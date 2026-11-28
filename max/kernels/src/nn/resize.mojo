@@ -99,11 +99,10 @@ def coord_transform[
             # this matches pytorch
             if out_dim == 1:
                 return 0
-            # note: resized image will have same corners as original image
-            return (
-                out_coord_f32
-                * (Float64(in_dim - 1) / Float64(out_dim - 1)).cast[.float32]()
-            )
+            # note: resized image will have same corners as original image.
+            # Float32, not Float64: this runs inside GPU kernels, and Metal
+            # has no float64.
+            return out_coord_f32 * (Float32(in_dim - 1) / Float32(out_dim - 1))
         case .Asymmetric:
             return out_coord_f32 / scale
         case _:

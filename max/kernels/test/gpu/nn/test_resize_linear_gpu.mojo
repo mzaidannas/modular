@@ -79,6 +79,64 @@ def test_resize_linear_gpu_upsample() raises:
             )
 
 
+def test_resize_linear_gpu_upsample_align_corners() raises:
+    """Upsamples 2x2 to 4x4 with align_corners on the GPU.
+
+    torch reference `interpolate(x, (4, 4), mode="bilinear",
+    align_corners=True)`. The coordinate transform must stay in float32,
+    since Metal has no float64 and fails to compile the kernel otherwise.
+    """
+    comptime input_layout = row_major[1, 1, 2, 2]()
+    comptime output_layout = row_major[1, 1, 4, 4]()
+
+    with DeviceContext() as ctx:
+        var input_host = ctx.enqueue_create_host_buffer[.float32](4)
+        input_host[0] = Float32(1.0)
+        input_host[1] = Float32(2.0)
+        input_host[2] = Float32(3.0)
+        input_host[3] = Float32(4.0)
+
+        var input_device = ctx.enqueue_create_buffer[.float32](4)
+        var output_device = ctx.enqueue_create_buffer[.float32](16)
+        ctx.enqueue_copy(input_device, input_host)
+
+        resize_linear_gpu[
+            coordinate_transformation_mode=CoordinateTransformationMode.AlignCorners,
+            antialias=False,
+        ](
+            TileTensor(input_device, input_layout),
+            TileTensor(output_device, output_layout),
+            ctx,
+        )
+
+        var output_host = ctx.enqueue_create_host_buffer[.float32](16)
+        ctx.enqueue_copy(output_host, output_device)
+        ctx.synchronize()
+
+        var expected = [
+            1.0,
+            1.33333,
+            1.66667,
+            2.0,
+            1.66667,
+            2.0,
+            2.33333,
+            2.66667,
+            2.33333,
+            2.66667,
+            3.0,
+            3.33333,
+            3.0,
+            3.33333,
+            3.66667,
+            4.0,
+        ]
+        for i in range(16):
+            assert_almost_equal(
+                output_host[i], Float32(expected[i]), atol=1e-4, rtol=1e-4
+            )
+
+
 def test_resize_linear_gpu_upsample_float16() raises:
     """Upsamples the 2x2->4x4 fixture at float16.
 
@@ -273,6 +331,7 @@ def test_resize_linear_gpu_same_shape_copies() raises:
 def main() raises:
     var suite = TestSuite()
     suite.test[test_resize_linear_gpu_upsample]()
+    suite.test[test_resize_linear_gpu_upsample_align_corners]()
     suite.test[test_resize_linear_gpu_upsample_float16]()
     suite.test[test_resize_linear_gpu_downsample_antialias]()
     suite.test[test_resize_linear_gpu_two_axis_pass]()
