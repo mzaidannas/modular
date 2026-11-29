@@ -707,9 +707,9 @@ GPU linear resize kernels writes."""
 struct _LinearAxisTaps(Movable):
     """The tent filter window of every output index along one resized axis.
 
-    `resize_linear_gpu` builds these once per axis on the device, so its
-    kernels read each window instead of mapping coordinates and evaluating
-    the filter per output.
+    `resize_linear_gpu` and `resize_linear_single_pass` build these once per
+    axis on the device, so their kernels read each window instead of mapping
+    coordinates and evaluating the filter per output.
     """
 
     var starts: DeviceBuffer[DType.int32]
@@ -1067,6 +1067,207 @@ def resize_linear_gpu[
         ctx,
     )
     _ = scratch^
+    _ = taps^
+
+
+def resize_linear_single_pass[
+    in_dtype: DType,
+    out_dtype: DType,
+    //,
+    coordinate_transformation_mode: CoordinateTransformationMode,
+    antialias: Bool,
+](
+    input: TileTensor[mut=False, in_dtype, address_space=.GENERIC, ...],
+    output: TileTensor[mut=True, out_dtype, address_space=.GENERIC, ...],
+    ctx: DeviceContext,
+) raises:
+    """Resizes input to output shape using linear interpolation in one pass.
+
+    Linear interpolation is separable, so each output value is the weighted
+    sum over the Cartesian product of the resized axes' filter windows,
+    normalized by the total weight. Unlike `resize_linear_gpu`, this needs no
+    scratch buffers and launches one resize kernel, at the cost of reading
+    the product of the window sizes per output instead of their sum. The
+    input and output must be row-major, and their types may differ, as in
+    `resize_linear_gpu`.
+
+    Parameters:
+        in_dtype: The input element type.
+        out_dtype: The output element type.
+        coordinate_transformation_mode: How to map a coordinate in output to a coordinate in input.
+        antialias: Whether to stretch the linear filter by 1 / scale when
+            downsampling, which reads more input points to avoid aliasing.
+
+    Args:
+        input: The input to be resized.
+        output: The output containing the resized input.
+        ctx: The device context that runs the kernel.
+    """
+    _check_resize_shapes(input, output)
+    comptime rank = input.rank
+    comptime last = rank - 1
+    comptime acc_dtype = _linear_acc_dtype[in_dtype, out_dtype]()
+    comptime width = _LINEAR_GPU_VECTOR_WIDTH
+    comptime IntPtr = MutPointer[Int32, MutUntrackedOrigin]
+    comptime WeightPtr = MutPointer[Float32, MutUntrackedOrigin]
+
+    var in_shape = StaticTuple[Int, rank](fill=0)
+    var out_shape = StaticTuple[Int, rank](fill=0)
+    var any_resized = False
+    for d in range(rank):
+        in_shape[d] = Int(input.dim(d))
+        out_shape[d] = Int(output.dim(d))
+        any_resized = any_resized or in_shape[d] != out_shape[d]
+    if not any_resized:
+        return _copy_cast(input, output, ctx)
+
+    var in_strides = StaticTuple[Int, rank](fill=1)
+    for d in reversed(range(rank - 1)):
+        in_strides[d] = in_strides[d + 1] * in_shape[d + 1]
+
+    var taps = List[_LinearAxisTaps](capacity=rank)
+    var resized = StaticTuple[Bool, rank](fill=False)
+    var starts = StaticTuple[IntPtr, rank](fill=IntPtr.unsafe_dangling())
+    var lengths = StaticTuple[IntPtr, rank](fill=IntPtr.unsafe_dangling())
+    var weights = StaticTuple[WeightPtr, rank](fill=WeightPtr.unsafe_dangling())
+    var max_taps = StaticTuple[Int, rank](fill=0)
+    for d in range(rank):
+        if in_shape[d] == out_shape[d]:
+            continue
+        resized[d] = True
+        taps.append(
+            _linear_axis_taps[coordinate_transformation_mode, antialias](
+                in_shape[d], out_shape[d], ctx
+            )
+        )
+        starts[d] = (
+            taps[len(taps) - 1]
+            .starts.unsafe_ptr()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        lengths[d] = (
+            taps[len(taps) - 1]
+            .lengths.unsafe_ptr()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        weights[d] = (
+            taps[len(taps) - 1]
+            .weights.unsafe_ptr()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        max_taps[d] = taps[len(taps) - 1].max_taps
+
+    var src = input.ptr.unsafe_origin_cast[ImmUntrackedOrigin]()
+    var dst = output.ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+    var row_len = out_shape[last]
+    var launch_shape = Array[Int, rank](fill=0)
+    for d in range(rank):
+        launch_shape[d] = out_shape[d]
+    launch_shape[last] = ceildiv(row_len, width)
+
+    # Each thread writes `width` neighboring outputs of one row. The resized
+    # axes before the innermost are walked with an odometer, so no tap
+    # divides, and the axes that keep their size are skipped. The innermost
+    # axis is summed per output when it is resized, and read as one
+    # contiguous vector when it is not.
+    def interpolate[simd_width: Int, alignment: Int = 1](coords: Coord) {var}:
+        var first = Int(coords[last]) * width
+        var row = 0
+
+        # Per-axis window state, indexed only at compile time so it stays in
+        # registers.
+        var offset = 0
+        var win_len = Array[Int, rank](fill=1)
+        var win_weights = Array[Int, rank](fill=0)
+        var count = Array[Int, rank](fill=0)
+        var total_taps = 1
+        comptime for d in range(last):
+            var out_idx = Int(coords[d])
+            row = row * out_shape[d] + out_idx
+            if resized[d]:
+                offset += Int(starts[d][unsafe_offset=out_idx]) * in_strides[d]
+                win_len[d] = Int(lengths[d][unsafe_offset=out_idx])
+                win_weights[d] = out_idx * max_taps[d]
+                total_taps *= win_len[d]
+            else:
+                offset += out_idx * in_strides[d]
+
+        var acc = SIMD[acc_dtype, width](0)
+        var weight_sum = Scalar[acc_dtype](0)
+        var full = first + width <= row_len
+        for _ in range(total_taps):
+            var w = Scalar[acc_dtype](1)
+            comptime for d in range(last):
+                if resized[d]:
+                    w *= weights[d][
+                        unsafe_offset=win_weights[d] + count[d]
+                    ].cast[acc_dtype]()
+            weight_sum += w
+
+            var row_in = src.unsafe_offset(offset)
+            if resized[last]:
+                comptime for v in range(width):
+                    var i = first + v
+                    if i < row_len:
+                        var start = Int(starts[last][unsafe_offset=i])
+                        var tap_weights = weights[last].unsafe_offset(
+                            i * max_taps[last]
+                        )
+                        var sum = Scalar[acc_dtype](0)
+                        for t in range(Int(lengths[last][unsafe_offset=i])):
+                            sum += (
+                                row_in[unsafe_offset=start + t].cast[
+                                    acc_dtype
+                                ]()
+                                * tap_weights[unsafe_offset=t].cast[acc_dtype]()
+                            )
+                        acc[v] += w * sum
+            elif full:
+                acc += (
+                    row_in.unsafe_load[width=width](first).cast[acc_dtype]() * w
+                )
+            else:
+                for v in range(row_len - first):
+                    acc[v] += (
+                        row_in[unsafe_offset=first + v].cast[acc_dtype]() * w
+                    )
+
+            # Advance the odometer, innermost resized axis fastest.
+            var carry = True
+            comptime for k in range(last):
+                comptime d = last - 1 - k
+                if carry and resized[d]:
+                    count[d] += 1
+                    offset += in_strides[d]
+                    if count[d] < win_len[d]:
+                        carry = False
+                    else:
+                        offset -= win_len[d] * in_strides[d]
+                        count[d] = 0
+
+        # Normalizing handles image edges, where part of a window falls
+        # outside the input. The weights are separable, so the total weight
+        # is the product of the per-axis sums.
+        var dst_first = dst.unsafe_offset(row * row_len + first)
+        comptime for v in range(width):
+            var total_weight = weight_sum
+            if resized[last]:
+                var i = min(first + v, row_len - 1)
+                var tap_weights = weights[last].unsafe_offset(
+                    i * max_taps[last]
+                )
+                var last_sum = Scalar[acc_dtype](0)
+                for t in range(Int(lengths[last][unsafe_offset=i])):
+                    last_sum += tap_weights[unsafe_offset=t].cast[acc_dtype]()
+                total_weight *= last_sum
+            acc[v] /= total_weight
+        if full:
+            dst_first.unsafe_store(0, acc.cast[out_dtype]())
+        else:
+            for v in range(row_len - first):
+                dst_first[unsafe_offset=v] = acc[v].cast[out_dtype]()
+
+    elementwise[1](interpolate, Coord(launch_shape), ctx)
     _ = taps^
 
 
