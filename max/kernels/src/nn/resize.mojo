@@ -35,7 +35,7 @@ from std.memory import unsafe_memcpy
 from std.sys import simd_width_of, size_of
 
 from std.utils import StaticTuple
-from std.utils.coord import DynamicCoord
+from std.utils.coord import DynamicCoord, dyn_coord
 
 
 struct CoordinateTransformationMode(ImplicitlyCopyable):
@@ -698,26 +698,290 @@ def resize_linear[
     _ = tmp_buffer2^
 
 
-def resize_linear_gpu[
+comptime _LINEAR_GPU_VECTOR_WIDTH = 4
+"""How many neighboring outputs along the innermost axis each thread of the
+GPU linear resize kernels writes."""
+
+
+@fieldwise_init
+struct _LinearAxisTaps(Movable):
+    """The tent filter window of every output index along one resized axis.
+
+    `resize_linear_gpu` builds these once per axis on the device, so its
+    kernels read each window instead of mapping coordinates and evaluating
+    the filter per output.
+    """
+
+    var starts: DeviceBuffer[DType.int32]
+    """The first input index of each output index's window."""
+    var lengths: DeviceBuffer[DType.int32]
+    """The number of input indices in each output index's window."""
+    var weights: DeviceBuffer[DType.float32]
+    """Unnormalized filter weights, `max_taps` per output index; the entries
+    past an index's length are unused."""
+    var max_taps: Int
+    """The weight stride: an upper bound on every window's length."""
+
+
+def _linear_axis_taps[
     coordinate_transformation_mode: CoordinateTransformationMode,
     antialias: Bool,
-    dtype: DType,
+](in_dim: Int, out_dim: Int, ctx: DeviceContext) raises -> _LinearAxisTaps:
+    """Computes the windows of one resized axis on the device.
+
+    Each window matches the one `interpolate_point_1d` derives for the same
+    output index.
+
+    Parameters:
+        coordinate_transformation_mode: How to map a coordinate in output to a coordinate in input.
+        antialias: Whether to stretch the filter by 1 / scale when
+            downsampling.
+
+    Args:
+        in_dim: The size of the input axis.
+        out_dim: The size of the output axis.
+        ctx: The device context that builds the windows.
+
+    Returns:
+        The windows, which stay valid while the device runs the kernels
+        enqueued after this call.
+    """
+    var scale = _axis_scale(in_dim, out_dim)
+    var filter_scale = 1 / scale if antialias and scale < 1 else Float32(1)
+    # A window spans at most 2 * filter_scale + 1 indices; one more
+    # absorbs float rounding at either edge.
+    var max_taps = min(in_dim, Int(2 * filter_scale) + 2)
+    var taps = _LinearAxisTaps(
+        starts=ctx.enqueue_create_buffer[DType.int32](out_dim),
+        lengths=ctx.enqueue_create_buffer[DType.int32](out_dim),
+        weights=ctx.enqueue_create_buffer[DType.float32](out_dim * max_taps),
+        max_taps=max_taps,
+    )
+    var starts = taps.starts.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var lengths = taps.lengths.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var weights = taps.weights.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    def build[simd_width: Int, alignment: Int = 1](coords: Coord) {var}:
+        var i = Int(coords[0])
+        var center = (
+            coord_transform[coordinate_transformation_mode](
+                i, in_dim, out_dim, scale
+            )
+            + 0.5
+        )
+        var xmin = max(Int(center - filter_scale + 0.5), 0)
+        var xmax = min(in_dim, Int(center + filter_scale + 0.5))
+        var length = min(xmax - xmin, max_taps)
+        var inv_filter_scale = 1 / filter_scale
+        starts[unsafe_offset=i] = Int32(xmin)
+        lengths[unsafe_offset=i] = Int32(length)
+        for k in range(length):
+            weights[unsafe_offset=i * max_taps + k] = linear_filter(
+                ((Float32(xmin + k) + Float32(0.5)) - center) * inv_filter_scale
+            )
+
+    elementwise[1](build, dyn_coord[.int64]((out_dim,)), ctx)
+    return taps^
+
+
+@inline(.always)
+def _linear_acc_dtype[in_dtype: DType, out_dtype: DType]() -> DType:
+    """Returns the accumulator type of the GPU linear resize kernels: float64
+    when either side is float64, so 16-bit types never round per tap."""
+    return (
+        DType.float64 if in_dtype == .float64
+        or out_dtype == .float64 else DType.float32
+    )
+
+
+def _copy_cast[
+    in_dtype: DType, out_dtype: DType, //
 ](
-    input: TileTensor[mut=False, dtype, address_space=.GENERIC, ...],
-    output: TileTensor[mut=True, dtype, address_space=.GENERIC, ...],
+    input: TileTensor[mut=False, in_dtype, address_space=.GENERIC, ...],
+    output: TileTensor[mut=True, out_dtype, address_space=.GENERIC, ...],
+    ctx: DeviceContext,
+) raises:
+    """Copies a same-shape input to the output, converting its type."""
+
+    def copy[simd_width: Int, alignment: Int = 1](coords: Coord) {var}:
+        output.store(coords, input.load[width=1](coords).cast[out_dtype]())
+
+    elementwise[1](copy, output.layout.shape_coord(), ctx)
+
+
+def _linear_axis_pass[
+    in_dtype: DType, out_dtype: DType, //
+](
+    src: ImmPointer[Scalar[in_dtype], ImmUntrackedOrigin],
+    dst: MutPointer[Scalar[out_dtype], MutUntrackedOrigin],
+    outer: Int,
+    in_len: Int,
+    out_len: Int,
+    inner: Int,
+    taps: _LinearAxisTaps,
+    ctx: DeviceContext,
+) raises:
+    """Resizes the middle axis of a row-major `[outer, in_len, inner]` tensor
+    to `out_len`, the one-axis pass of `resize_linear_gpu`.
+
+    Args:
+        src: The row-major input.
+        dst: The row-major `[outer, out_len, inner]` output.
+        outer: The product of the axes before the resized one.
+        in_len: The input size of the resized axis.
+        out_len: The output size of the resized axis.
+        inner: The product of the axes after the resized one.
+        taps: The windows of the resized axis.
+        ctx: The device context that runs the pass.
+    """
+    comptime acc_dtype = _linear_acc_dtype[in_dtype, out_dtype]()
+    comptime width = _LINEAR_GPU_VECTOR_WIDTH
+    var starts = taps.starts.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var lengths = taps.lengths.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var weights = taps.weights.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var max_taps = taps.max_taps
+
+    if inner == 1:
+        # The resized axis is innermost: each thread writes `width`
+        # neighboring outputs of one row, each with its own window.
+        def along_row[simd_width: Int, alignment: Int = 1](coords: Coord) {var}:
+            var row = Int(coords[0])
+            var first = Int(coords[1]) * width
+            var src_row = src.unsafe_offset(row * in_len)
+            var dst_row = dst.unsafe_offset(row * out_len)
+            comptime for v in range(width):
+                var i = first + v
+                if i < out_len:
+                    var start = Int(starts[unsafe_offset=i])
+                    var tap_weights = weights.unsafe_offset(i * max_taps)
+                    var acc = Scalar[acc_dtype](0)
+                    var weight_sum = Scalar[acc_dtype](0)
+                    for t in range(Int(lengths[unsafe_offset=i])):
+                        var w = tap_weights[unsafe_offset=t].cast[acc_dtype]()
+                        acc += (
+                            src_row[unsafe_offset=start + t].cast[acc_dtype]()
+                            * w
+                        )
+                        weight_sum += w
+                    dst_row[unsafe_offset=i] = (acc / weight_sum).cast[
+                        out_dtype
+                    ]()
+
+        elementwise[1](
+            along_row, dyn_coord[.int64]((outer, ceildiv(out_len, width))), ctx
+        )
+        return
+
+    # Outputs that are neighbors along the inner axes share one window, so
+    # each thread reads `width` contiguous inputs per tap.
+    def across_rows[simd_width: Int, alignment: Int = 1](coords: Coord) {var}:
+        var o = Int(coords[0])
+        var i = Int(coords[1])
+        var first = Int(coords[2]) * width
+        var row = o * out_len + i
+        var start = Int(starts[unsafe_offset=i])
+        var length = Int(lengths[unsafe_offset=i])
+        var tap_weights = weights.unsafe_offset(i * max_taps)
+        var src_first = src.unsafe_offset((o * in_len + start) * inner + first)
+        var dst_first = dst.unsafe_offset(row * inner + first)
+        if first + width <= inner:
+            var acc = SIMD[acc_dtype, width](0)
+            var weight_sum = Scalar[acc_dtype](0)
+            for t in range(length):
+                var w = tap_weights[unsafe_offset=t].cast[acc_dtype]()
+                acc += (
+                    src_first.unsafe_load[width=width](t * inner).cast[
+                        acc_dtype
+                    ]()
+                    * w
+                )
+                weight_sum += w
+            dst_first.unsafe_store(0, (acc / weight_sum).cast[out_dtype]())
+        else:
+            for v in range(inner - first):
+                var acc = Scalar[acc_dtype](0)
+                var weight_sum = Scalar[acc_dtype](0)
+                for t in range(length):
+                    var w = tap_weights[unsafe_offset=t].cast[acc_dtype]()
+                    acc += (
+                        src_first[unsafe_offset=t * inner + v].cast[acc_dtype]()
+                        * w
+                    )
+                    weight_sum += w
+                dst_first[unsafe_offset=v] = (acc / weight_sum).cast[
+                    out_dtype
+                ]()
+
+    elementwise[1](
+        across_rows,
+        dyn_coord[.int64]((outer, out_len, ceildiv(inner, width))),
+        ctx,
+    )
+
+
+def _linear_pass_on_shape[
+    in_dtype: DType, out_dtype: DType, rank: Int, //
+](
+    src: ImmPointer[Scalar[in_dtype], ImmUntrackedOrigin],
+    dst: MutPointer[Scalar[out_dtype], MutUntrackedOrigin],
+    mut shape: Array[Int, rank],
+    dim: Int,
+    final_shape: Array[Int, rank],
+    taps: _LinearAxisTaps,
+    ctx: DeviceContext,
+) raises:
+    """Runs `_linear_axis_pass` on axis `dim` of a row-major tensor of shape
+    `shape`, then updates `shape` to the pass's output shape."""
+    var outer = 1
+    for d in range(dim):
+        outer *= shape[d]
+    var inner = 1
+    for d in range(dim + 1, rank):
+        inner *= shape[d]
+    _linear_axis_pass(
+        src, dst, outer, shape[dim], final_shape[dim], inner, taps, ctx
+    )
+    shape[dim] = final_shape[dim]
+
+
+def resize_linear_gpu[
+    in_dtype: DType,
+    out_dtype: DType,
+    //,
+    coordinate_transformation_mode: CoordinateTransformationMode,
+    antialias: Bool,
+](
+    input: TileTensor[mut=False, in_dtype, address_space=.GENERIC, ...],
+    output: TileTensor[mut=True, out_dtype, address_space=.GENERIC, ...],
     ctx: DeviceContext,
 ) raises:
     """Resizes input to output shape using linear interpolation on the GPU.
 
     Interpolation is separable, so this runs one pass per resized axis, the
     same as `resize_linear`, with each pass writing into a scratch buffer
-    until the last, which writes the output.
+    until the last, which writes the output. The input and output must be
+    row-major. Their types may differ, so a resize can also convert, for
+    example from 8-bit pixels to float32: values are accumulated in float32
+    (float64 if either side is float64) and converted once on store.
 
     Parameters:
+        in_dtype: The input element type.
+        out_dtype: The output element type.
         coordinate_transformation_mode: How to map a coordinate in output to a coordinate in input.
         antialias: Whether to stretch the linear filter by 1 / scale when
             downsampling, which reads more input points to avoid aliasing.
-        dtype: Type of input and output.
 
     Args:
         input: The input to be resized, on the device.
@@ -726,66 +990,84 @@ def resize_linear_gpu[
     """
     _check_resize_shapes(input, output)
     comptime rank = input.rank
+    # Scratch keeps a floating-point output type and widens an integer one,
+    # so no pass between the first and the last rounds to an integer.
+    comptime mid_dtype = (
+        out_dtype if out_dtype.is_floating_point() else DType.float32
+    )
 
-    var in_shape = _coord_to_array(input.layout.shape_coord())
-    var out_shape = in_shape.copy()
-    var final_shape = _coord_to_array(output.layout.shape_coord())
-    var scales = StaticTuple[Float32, rank]()
+    var in_shape = Array[Int, rank](fill=0)
+    var final_shape = Array[Int, rank](fill=0)
+    for d in range(rank):
+        in_shape[d] = Int(input.dim(d))
+        final_shape[d] = Int(output.dim(d))
     var resize_dims = List[Int](capacity=rank)
     for i in range(rank):
-        scales[i] = _axis_scale(in_shape[i], final_shape[i])
         if in_shape[i] != final_shape[i]:
             resize_dims.append(i)
 
     if len(resize_dims) == 0:
+        return _copy_cast(input, output, ctx)
 
-        def copy[simd_width: Int, alignment: Int = 1](coords: Coord) {var}:
-            output.store(coords, input.load[width=1](coords))
+    var taps = List[_LinearAxisTaps](capacity=len(resize_dims))
+    for dim in resize_dims:
+        taps.append(
+            _linear_axis_taps[coordinate_transformation_mode, antialias](
+                in_shape[dim], final_shape[dim], ctx
+            )
+        )
 
-        elementwise[1](copy, output.layout.shape_coord(), ctx)
+    var shape = in_shape.copy()
+    var src = input.ptr.unsafe_origin_cast[ImmUntrackedOrigin]()
+    var dst = output.ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+    var last_pass = len(resize_dims) - 1
+    if last_pass == 0:
+        _linear_pass_on_shape(
+            src, dst, shape, resize_dims[0], final_shape, taps[0], ctx
+        )
         return
 
-    var scratch = List[DeviceBuffer[dtype]]()
-    var in_ptr = input.ptr.unsafe_origin_cast[MutUntrackedOrigin]()
-    for dim_idx in range(len(resize_dims)):
-        var resize_dim = resize_dims[dim_idx]
-        out_shape[resize_dim] = final_shape[resize_dim]
+    # The passes before the last ping-pong between at most two scratch
+    # buffers, each sized for the largest intermediate.
+    var scratch_len = 0
+    var mid_shape = in_shape.copy()
+    for pass_idx in range(last_pass):
+        mid_shape[resize_dims[pass_idx]] = final_shape[resize_dims[pass_idx]]
+        scratch_len = max(scratch_len, Int(Coord(mid_shape).product()))
+    var scratch = List[DeviceBuffer[mid_dtype]](capacity=2)
+    for _ in range(min(last_pass, 2)):
+        scratch.append(ctx.enqueue_create_buffer[mid_dtype](scratch_len))
 
-        var out_ptr = output.ptr.unsafe_origin_cast[MutUntrackedOrigin]()
-        if dim_idx != len(resize_dims) - 1:
-            var buffer = ctx.enqueue_create_buffer[dtype](
-                Int(Coord(out_shape).product())
+    var mid_src = ImmPointer[
+        Scalar[mid_dtype], ImmUntrackedOrigin
+    ].unsafe_dangling()
+    for pass_idx in range(last_pass):
+        var mid_dst = (
+            scratch[pass_idx % 2]
+            .unsafe_ptr()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        var dim = resize_dims[pass_idx]
+        if pass_idx == 0:
+            _linear_pass_on_shape(
+                src, mid_dst, shape, dim, final_shape, taps[pass_idx], ctx
             )
-            out_ptr = buffer.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-            scratch.append(buffer^)
-
-        var in_buf = TileTensor(in_ptr, row_major(Coord(in_shape)))
-        var out_buf = TileTensor(out_ptr, row_major(Coord(out_shape)))
-        var scale = scales[resize_dim]
-
-        def interpolate[
-            simd_width: Int, alignment: Int = 1
-        ](coords: Coord) {var}:
-            interpolate_point_1d[
-                InputLayoutType=in_buf.LayoutType,
-                coordinate_transformation_mode,
-                antialias,
-            ](
-                resize_dim,
-                _coord_to_array(coords),
-                scale,
-                in_buf,
-                out_buf,
+        else:
+            _linear_pass_on_shape(
+                mid_src, mid_dst, shape, dim, final_shape, taps[pass_idx], ctx
             )
-
-        elementwise[1](interpolate, out_buf.layout.shape_coord(), ctx)
-
-        in_shape = out_shape.copy()
-        in_ptr = out_ptr
-
+        mid_src = mid_dst.as_imm()
+    _linear_pass_on_shape(
+        mid_src,
+        dst,
+        shape,
+        resize_dims[last_pass],
+        final_shape,
+        taps[last_pass],
+        ctx,
+    )
     _ = scratch^
+    _ = taps^
 
 
 def resize_cubic[

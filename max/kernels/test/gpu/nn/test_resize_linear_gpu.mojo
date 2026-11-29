@@ -11,13 +11,65 @@
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
 
-from layout import TileTensor, row_major
+from layout import Coord, TileTensor, coord, row_major
 from max.gpu.host import DeviceContext
 from nn.resize import (
     CoordinateTransformationMode,
+    resize_linear,
     resize_linear_gpu,
 )
 from std.testing import assert_almost_equal, assert_equal, TestSuite
+
+
+def _check_against_cpu[
+    in_dtype: DType,
+    out_dtype: DType,
+    coordinate_transformation_mode: CoordinateTransformationMode,
+    antialias: Bool,
+](
+    input_dim: Coord, output_dim: Coord, atol: Float64, ctx: DeviceContext
+) raises where (input_dim.all_dims_known and output_dim.all_dims_known):
+    """Checks `resize_linear_gpu` against the CPU `resize_linear`.
+
+    The CPU reference resizes a float32 copy of the input; the GPU resize
+    reads `in_dtype` and writes `out_dtype` in one call, so its output must
+    match the reference converted to `out_dtype`.
+    """
+    comptime in_n = input_dim.static_product
+    comptime out_n = output_dim.static_product
+
+    var in_host = ctx.enqueue_create_host_buffer[in_dtype](in_n)
+    var in_f32 = ctx.enqueue_create_host_buffer[.float32](in_n)
+    var out_cpu = ctx.enqueue_create_host_buffer[.float32](out_n)
+    var out_gpu = ctx.enqueue_create_host_buffer[out_dtype](out_n)
+    ctx.synchronize()
+    for i in range(in_n):
+        in_host[i] = Scalar[in_dtype]((i * 37) % 251)
+        in_f32[i] = in_host[i].cast[.float32]()
+
+    resize_linear[coordinate_transformation_mode, antialias](
+        TileTensor(in_f32, row_major(input_dim)).as_imm(),
+        TileTensor(out_cpu, row_major(output_dim)),
+    )
+
+    var in_dev = ctx.enqueue_create_buffer[in_dtype](in_n)
+    var out_dev = ctx.enqueue_create_buffer[out_dtype](out_n)
+    ctx.enqueue_copy(in_dev, in_host)
+    resize_linear_gpu[coordinate_transformation_mode, antialias](
+        TileTensor(in_dev, row_major(input_dim)).as_imm(),
+        TileTensor(out_dev, row_major(output_dim)),
+        ctx,
+    )
+    ctx.enqueue_copy(out_gpu, out_dev)
+    ctx.synchronize()
+
+    for i in range(out_n):
+        assert_almost_equal(
+            out_gpu[i].cast[.float64](),
+            out_cpu[i].cast[out_dtype]().cast[.float64](),
+            atol=atol,
+            rtol=1e-4,
+        )
 
 
 def test_resize_linear_gpu_upsample() raises:
@@ -328,6 +380,69 @@ def test_resize_linear_gpu_same_shape_copies() raises:
             assert_equal(output_host[i], Float32(i))
 
 
+def test_resize_linear_gpu_partial_vectors() raises:
+    """Covers rows whose length is not a multiple of the outputs each thread
+    writes, so the passes take their scalar tail paths."""
+    comptime HalfPixel = CoordinateTransformationMode.HalfPixel
+    with DeviceContext() as ctx:
+        _check_against_cpu[.float32, .float32, HalfPixel, False](
+            coord[1, 2, 3, 7], coord[1, 2, 5, 10], 1e-4, ctx
+        )
+        _check_against_cpu[.float32, .float32, HalfPixel, True](
+            coord[1, 1, 9, 13], coord[1, 1, 4, 5], 1e-4, ctx
+        )
+
+
+def test_resize_linear_gpu_channels_last() raises:
+    """Resizes the middle axes of channels-last tensors, so the innermost
+    axis keeps its size and is read as contiguous vectors."""
+    comptime HalfPixel = CoordinateTransformationMode.HalfPixel
+    with DeviceContext() as ctx:
+        _check_against_cpu[.float32, .float32, HalfPixel, False](
+            coord[1, 5, 6, 3], coord[1, 9, 4, 3], 1e-4, ctx
+        )
+        _check_against_cpu[.float32, .float32, HalfPixel, True](
+            coord[2, 8, 6, 8], coord[2, 3, 4, 8], 1e-4, ctx
+        )
+
+
+def test_resize_linear_gpu_low_rank() raises:
+    with DeviceContext() as ctx:
+        _check_against_cpu[
+            .float32, .float32, CoordinateTransformationMode.HalfPixel, True
+        ](coord[11], coord[4], 1e-4, ctx)
+        _check_against_cpu[
+            .float32, .float32, CoordinateTransformationMode.AlignCorners, False
+        ](coord[3, 4], coord[7, 4], 1e-4, ctx)
+
+
+def test_resize_linear_gpu_four_axes() raises:
+    """Mixes upsampled and downsampled axes; four resized axes run the
+    passes through both scratch buffers."""
+    with DeviceContext() as ctx:
+        _check_against_cpu[
+            .float32, .float32, CoordinateTransformationMode.Asymmetric, False
+        ](coord[3, 9, 2, 10], coord[2, 4, 5, 3], 1e-4, ctx)
+        _check_against_cpu[
+            .float32, .float32, CoordinateTransformationMode.HalfPixel, True
+        ](coord[1, 1, 4, 12], coord[1, 1, 6, 3], 1e-4, ctx)
+
+
+def test_resize_linear_gpu_converts_while_resizing() raises:
+    """Reads 8-bit pixels or writes float16 in the same call as the resize."""
+    comptime HalfPixel = CoordinateTransformationMode.HalfPixel
+    with DeviceContext() as ctx:
+        _check_against_cpu[.uint8, .float32, HalfPixel, False](
+            coord[1, 3, 6, 10], coord[1, 3, 4, 7], 1e-3, ctx
+        )
+        _check_against_cpu[.uint8, .float32, HalfPixel, True](
+            coord[1, 3, 12, 9], coord[1, 3, 5, 4], 1e-3, ctx
+        )
+        _check_against_cpu[.float32, .float16, HalfPixel, False](
+            coord[1, 2, 5, 6], coord[1, 2, 8, 11], 0.25, ctx
+        )
+
+
 def main() raises:
     var suite = TestSuite()
     suite.test[test_resize_linear_gpu_upsample]()
@@ -336,4 +451,9 @@ def main() raises:
     suite.test[test_resize_linear_gpu_downsample_antialias]()
     suite.test[test_resize_linear_gpu_two_axis_pass]()
     suite.test[test_resize_linear_gpu_same_shape_copies]()
+    suite.test[test_resize_linear_gpu_partial_vectors]()
+    suite.test[test_resize_linear_gpu_channels_last]()
+    suite.test[test_resize_linear_gpu_low_rank]()
+    suite.test[test_resize_linear_gpu_four_axes]()
+    suite.test[test_resize_linear_gpu_converts_while_resizing]()
     suite^.run()
