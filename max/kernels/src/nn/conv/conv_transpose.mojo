@@ -2634,6 +2634,24 @@ def _conv_transpose_phase_filter_kernel[
     )
 
 
+@inline(.always)
+def _m5_takes_dtype[dtype: DType]() -> Bool:
+    """Returns whether the M5 Neural Accelerator paths take `dtype` inputs.
+
+    bf16 always. fp32 follows the M5 matmul's policy: the simdgroup MMA
+    truncates fp32 inputs to fp19 (10 mantissa bits), which is allowed unless
+    `MODULAR_APPLE_M5_ALLOW_LOSSY_F32_MATMUL=0`.
+    """
+    comptime if dtype == .bfloat16:
+        return True
+    elif dtype == .float32:
+        from linalg.utils_gpu import _apple_m5_allow_lossy_f32_matmul
+
+        return _apple_m5_allow_lossy_f32_matmul()
+    else:
+        return False
+
+
 def _apple_mma_serves[
     dtype: DType
 ](
@@ -2648,14 +2666,19 @@ def _apple_mma_serves[
     convolution of an NHWC `dtype` input with `C` channels and an `R x S`
     filter.
 
-    It needs a bf16 input on an Apple M5 or newer, dilation 1, and every
-    stride phase with at least two taps and 16 taps times input channels. The
-    shortest phase has `floor(R / s_h) x floor(S / s_w)` taps.
+    It needs a bf16 input, or an fp32 one when lossy fp32 is allowed, on an
+    Apple M5 or newer, dilation 1, and every stride phase with at least two
+    taps and 16 taps times input channels. The shortest phase has
+    `floor(R / s_h) x floor(S / s_w)` taps.
     """
-    comptime if not (ctx.target.is_apple_gpu() and dtype == .bfloat16):
+    comptime if not (
+        ctx.target.is_apple_gpu() and (dtype == .bfloat16 or dtype == .float32)
+    ):
         return False
     else:
         if Int(dilation[0]) != 1 or Int(dilation[1]) != 1:
+            return False
+        if not _m5_takes_dtype[dtype]():
             return False
         var stride_h = Int(stride[0])
         var stride_w = Int(stride[1])
@@ -2667,6 +2690,67 @@ def _apple_mma_serves[
             and min_taps * C >= 16
             and ctx.compute_capability() >= 5
         )
+
+
+@__name(t"conv_transpose_phase_filter_nk_{filter_type}_cfrs_{filter_is_cfrs}")
+def _conv_transpose_phase_filter_nk_kernel[
+    filter_type: DType,
+    filter_is_cfrs: Bool,
+    FilterLayoutType: TensorLayout,
+    filter_origin: ImmOrigin,
+    FilterEngine: TensorEngine,
+    NKLayoutType: TensorLayout,
+    nk_origin: MutOrigin,
+    NKEngine: TensorEngine,
+](
+    filter: TileTensor[
+        filter_type, FilterLayoutType, filter_origin, Engine=FilterEngine
+    ],
+    filter_nk: TileTensor[
+        filter_type, NKLayoutType, nk_origin, Engine=NKEngine
+    ],
+    taps: Coord[Int, Int],
+    phase: Coord[Int, Int],
+    stride: Coord[Int, Int],
+):
+    """Gathers one stride phase's filter taps, flipped, into the
+    `(C_out, K = T_h * T_w * C_in)` matrix the M5 conv GEMM reads, with K
+    ordered `(k_h, k_w, c)` like its im2col gather.
+
+    Parameters:
+        filter_type: Element type of both filters.
+        filter_is_cfrs: Whether `filter` is CFRS, not RSFC.
+        FilterLayoutType: Memory layout of `filter`.
+        filter_origin: Origin of `filter`.
+        FilterEngine: Storage engine of `filter`.
+        NKLayoutType: Memory layout of `filter_nk`.
+        nk_origin: Origin of `filter_nk`.
+        NKEngine: Storage engine of `filter_nk`.
+
+    Args:
+        filter: Transposed-convolution filter in RSFC or CFRS layout.
+        filter_nk: Forward-convolution filter of the phase, `(C_out, K)`.
+        taps: Taps of the phase, `(T_h, T_w)`.
+        phase: Output phase `(p_h, p_w)`.
+        stride: Stride along the height and width.
+    """
+    var t_h = Int(taps[0])
+    var t_w = Int(taps[1])
+    var F = Int(filter_nk.dim[0]())
+    var K = Int(filter_nk.dim[1]())
+    var C = K // (t_h * t_w)
+    var i = Int(global_idx.x)
+    if i >= F * K:
+        return
+    var f, k = divmod(i, K)
+    var tap, c = divmod(k, C)
+    var k_h, k_w = divmod(tap, t_w)
+    var r = Int(phase[0]) + Int(stride[0]) * (t_h - 1 - k_h)
+    var s = Int(phase[1]) + Int(stride[1]) * (t_w - 1 - k_w)
+    filter_nk.store(
+        Coord(f, k),
+        filter.load[width=1](_filter_coord[filter_is_cfrs](r, s, f, c)),
+    )
 
 
 def _conv_transposed_gpu_apple_mma[
@@ -2715,14 +2799,18 @@ def _conv_transposed_gpu_apple_mma[
     """
     comptime if not (
         ctx.target.is_apple_gpu()
-        and input.dtype == .bfloat16
-        and filter.dtype == .bfloat16
+        and (input.dtype == .bfloat16 or input.dtype == .float32)
+        and filter.dtype == input.dtype
         and not channels_first
         and input.flat_rank == 4
         and filter.flat_rank == 4
     ):
         return False
     else:
+        from linalg.matmul.gpu.apple import (
+            ConvIm2colParams,
+            enqueue_apple_conv2d,
+        )
         from nn.conv.gpu.im2col_matmul_2d import (
             dispatch_fused_im2col_conv2d_apple,
         )
@@ -2763,71 +2851,173 @@ def _conv_transposed_gpu_apple_mma[
             for p_w in range(stride_w):
                 var t_h = ceildiv(R - p_h, stride_h)
                 var t_w = ceildiv(S - p_w, stride_w)
-                var phase_filter = TileTensor(
-                    phase_filter_buf.unsafe_ptr(),
-                    row_major(t_h, t_w, C, F),
-                )
-                comptime repack = _conv_transpose_phase_filter_kernel[
-                    filter.dtype,
-                    filter_is_cfrs,
-                    filter.LayoutType,
-                    ImmOrigin(filter.origin),
-                    filter.Engine,
-                    phase_filter.LayoutType,
-                    phase_filter.origin,
-                    phase_filter.Engine,
-                ]
-                ctx.enqueue_function[repack](
-                    filter.as_imm(),
-                    phase_filter,
-                    Coord(p_h, p_w),
-                    Coord(stride_h, stride_w),
-                    execution_config=GridBlockLaunchConfig(
-                        grid_dim=ceildiv(t_h * t_w * C * F, 256),
-                        block_dim=256,
-                    ),
-                )
+                comptime if input.dtype == .bfloat16:
+                    var phase_filter = TileTensor(
+                        phase_filter_buf.unsafe_ptr(),
+                        row_major(t_h, t_w, C, F),
+                    )
+                    comptime repack = _conv_transpose_phase_filter_kernel[
+                        filter.dtype,
+                        filter_is_cfrs,
+                        filter.LayoutType,
+                        ImmOrigin(filter.origin),
+                        filter.Engine,
+                        phase_filter.LayoutType,
+                        phase_filter.origin,
+                        phase_filter.Engine,
+                    ]
+                    ctx.enqueue_function[repack](
+                        filter.as_imm(),
+                        phase_filter,
+                        Coord(p_h, p_w),
+                        Coord(stride_h, stride_w),
+                        execution_config=GridBlockLaunchConfig(
+                            grid_dim=ceildiv(t_h * t_w * C * F, 256),
+                            block_dim=256,
+                        ),
+                    )
 
-                var sub_output = TileTensor(
-                    scratch_buf.unsafe_ptr(),
-                    row_major(N, H + t_h - 1, W + t_w - 1, F),
-                )
+                    var sub_output = TileTensor(
+                        scratch_buf.unsafe_ptr(),
+                        row_major(N, H + t_h - 1, W + t_w - 1, F),
+                    )
 
-                @inline(.always)
-                def phase_store[
-                    _dtype: DType, _width: SIMDLength, alignment: Int = 1
-                ](coords: Coord, val: SIMD[_dtype, _width]) {
-                    var epilogue_fn,
-                    var p_h,
-                    var p_w,
-                    var stride_h,
-                    var stride_w,
-                    var pad_h,
-                    var pad_w,
-                    var HO,
-                    var WO,
-                }:
-                    var ho = stride_h * Int(coords[1]) + p_h - pad_h
-                    var wo = stride_w * Int(coords[2]) + p_w - pad_w
-                    if 0 <= ho < HO and 0 <= wo < WO:
-                        epilogue_fn[alignment=alignment](
-                            (Int(coords[0]), ho, wo, Int(coords[3])), val
-                        )
+                    @inline(.always)
+                    def phase_store[
+                        _dtype: DType, _width: SIMDLength, alignment: Int = 1
+                    ](coords: Coord, val: SIMD[_dtype, _width]) {
+                        var epilogue_fn,
+                        var p_h,
+                        var p_w,
+                        var stride_h,
+                        var stride_w,
+                        var pad_h,
+                        var pad_w,
+                        var HO,
+                        var WO,
+                    }:
+                        var ho = stride_h * Int(coords[1]) + p_h - pad_h
+                        var wo = stride_w * Int(coords[2]) + p_w - pad_w
+                        if 0 <= ho < HO and 0 <= wo < WO:
+                            epilogue_fn[alignment=alignment](
+                                (Int(coords[0]), ho, wo, Int(coords[3])), val
+                            )
 
-                if not dispatch_fused_im2col_conv2d_apple[has_epilogue_fn=True](
-                    input,
-                    phase_filter.as_imm(),
-                    sub_output,
-                    unit_stride,
-                    unit_stride,
-                    Coord(t_h - 1, t_w - 1),
-                    1,
-                    ctx,
-                    phase_store,
-                ):
-                    # Unreachable under the gates above; the caller's gather
-                    # kernel rewrites every output if it ever happens.
-                    return False
+                    if not dispatch_fused_im2col_conv2d_apple[
+                        has_epilogue_fn=True
+                    ](
+                        input,
+                        phase_filter.as_imm(),
+                        sub_output,
+                        unit_stride,
+                        unit_stride,
+                        Coord(t_h - 1, t_w - 1),
+                        1,
+                        ctx,
+                        phase_store,
+                    ):
+                        # Unreachable under the gates above; the caller's gather
+                        # kernel rewrites every output if it ever happens.
+                        return False
+                else:
+                    # The M5 conv dispatcher takes bf16 only; launch its GEMM
+                    # directly, on the NK filter it would have built.
+                    var K = t_h * t_w * C
+                    var filter_nk = TileTensor(
+                        phase_filter_buf.unsafe_ptr(), row_major(F, K)
+                    )
+                    comptime repack_nk = _conv_transpose_phase_filter_nk_kernel[
+                        filter.dtype,
+                        filter_is_cfrs,
+                        filter.LayoutType,
+                        ImmOrigin(filter.origin),
+                        filter.Engine,
+                        filter_nk.LayoutType,
+                        filter_nk.origin,
+                        filter_nk.Engine,
+                    ]
+                    ctx.enqueue_function[repack_nk](
+                        filter.as_imm(),
+                        filter_nk,
+                        Coord(t_h, t_w),
+                        Coord(p_h, p_w),
+                        Coord(stride_h, stride_w),
+                        execution_config=GridBlockLaunchConfig(
+                            grid_dim=ceildiv(F * K, 256), block_dim=256
+                        ),
+                    )
+                    var sub_h = H + t_h - 1
+                    var sub_w = W + t_w - 1
+                    var c_tt = TileTensor(
+                        scratch_buf.unsafe_ptr(),
+                        row_major(N * sub_h * sub_w, F),
+                    )
+                    var conv = ConvIm2colParams(
+                        H=Int32(H),
+                        W=Int32(W),
+                        C=Int32(C),
+                        R=Int32(t_h),
+                        S=Int32(t_w),
+                        H_out=Int32(sub_h),
+                        W_out=Int32(sub_w),
+                        pad_h=Int32(t_h - 1),
+                        pad_w=Int32(t_w - 1),
+                        stride_h=Int32(1),
+                        stride_w=Int32(1),
+                    )
+                    var sub_hw = sub_h * sub_w
+
+                    @inline(.always)
+                    def phase_gemm_store[
+                        _dtype: DType,
+                        _width: SIMDLength,
+                        *,
+                        alignment: Int,
+                    ](coords_2d: Coord, val: SIMD[_dtype, _width]) {
+                        var epilogue_fn,
+                        var sub_hw,
+                        var sub_w,
+                        var p_h,
+                        var p_w,
+                        var stride_h,
+                        var stride_w,
+                        var pad_h,
+                        var pad_w,
+                        var HO,
+                        var WO,
+                    }:
+                        comptime assert (
+                            coords_2d.rank == 2
+                        ), "the matmul epilogue contract is rank 2"
+                        var n, q = divmod(Int(coords_2d[0]), sub_hw)
+                        var q_h, q_w = divmod(q, sub_w)
+                        var ho = stride_h * q_h + p_h - pad_h
+                        var wo = stride_w * q_w + p_w - pad_w
+                        if 0 <= ho < HO and 0 <= wo < WO:
+                            epilogue_fn[alignment=alignment](
+                                (n, ho, wo, Int(coords_2d[1])),
+                                rebind[SIMD[output_type, _width]](val),
+                            )
+
+                    enqueue_apple_conv2d[
+                        in_type=input.dtype,
+                        c_type=output_type,
+                        has_epilogue_fn=True,
+                    ](
+                        c_tt,
+                        input,
+                        # Equal dtypes under the gate above; the launcher
+                        # takes one `in_type` for both operands.
+                        TileTensor(
+                            rebind[
+                                MutPointer[Scalar[input.dtype], MutAnyOrigin]
+                            ](phase_filter_buf.unsafe_ptr()),
+                            row_major(F, K),
+                        ).as_imm(),
+                        conv,
+                        ctx,
+                        phase_gemm_store,
+                    )
 
         _ = phase_filter_buf^
         _ = scratch_buf^
@@ -2864,8 +3054,9 @@ def _conv_transposed_gpu_apple_gemm[
     polyphase path does not serve.
 
     Returns False, with nothing enqueued, unless the input is bf16 NHWC with
-    an RSFC filter on an M5 or newer, dilation is 1, and the GEMM is one the
-    M5 matmul takes (`N * H * W > 1`, `R * S * C_out >= 64`, `C_in >= 16`).
+    an RSFC filter on an M5 or newer (or fp32, under the lossy-fp32 policy of
+    `_m5_takes_dtype`), dilation is 1, and the GEMM is one the M5 matmul
+    takes (`N * H * W > 1`, `R * S * C_out >= 64`, `C_in >= 16`).
 
     Parameters:
         EpilogueFnType: Type of `epilogue_fn` (inferred).
@@ -2891,8 +3082,8 @@ def _conv_transposed_gpu_apple_gemm[
     """
     comptime if not (
         ctx.target.is_apple_gpu()
-        and input.dtype == .bfloat16
-        and filter.dtype == .bfloat16
+        and (input.dtype == .bfloat16 or input.dtype == .float32)
+        and filter.dtype == input.dtype
         and not channels_first
         and not filter_is_cfrs
         and input.flat_rank == 4
@@ -2927,6 +3118,7 @@ def _conv_transposed_gpu_apple_gemm[
             or cols < 64
             or C < 16
             or HO * WO == 0
+            or not _m5_takes_dtype[input.dtype]()
             or ctx.compute_capability() < 5
         ):
             return False
@@ -3174,8 +3366,8 @@ def _conv_transposed_gpu_via_channels_last[
 comptime _CHANNELS_LAST_MIN_CHANNELS = 32
 """Input channels from which an NCHW transposed convolution runs faster
 through channels-last copies than on the NCHW gather kernel. Below it the
-NCHW kernel's coalesced loads across threads win; on an M5, bf16 shapes the
-Neural Accelerators serve always take the copies."""
+NCHW kernel's coalesced loads across threads win, except for bf16 shapes the
+M5 polyphase path serves."""
 
 
 def _conv_transposed_gpu_portable[
@@ -3222,9 +3414,19 @@ def _conv_transposed_gpu_portable[
     """
     comptime if channels_first and filter_is_cfrs:
         var C = Int(input.dim[1]())
-        if C >= _CHANNELS_LAST_MIN_CHANNELS or _apple_mma_serves[input.dtype](
-            ctx, Int(filter.dim[2]()), Int(filter.dim[3]()), C, stride, dilation
-        ):
+        # Below `_CHANNELS_LAST_MIN_CHANNELS` the copies pay off only for bf16
+        # on the M5 polyphase path; fp32 there runs faster on the NCHW kernel.
+        var m5_bf16 = False
+        comptime if input.dtype == .bfloat16:
+            m5_bf16 = _apple_mma_serves[input.dtype](
+                ctx,
+                Int(filter.dim[2]()),
+                Int(filter.dim[3]()),
+                C,
+                stride,
+                dilation,
+            )
+        if C >= _CHANNELS_LAST_MIN_CHANNELS or m5_bf16:
             _conv_transposed_gpu_via_channels_last[output_type](
                 input,
                 filter,

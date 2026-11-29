@@ -15,12 +15,13 @@
 For each shape and dtype (fp32, then bf16), times the register-tiled CPU
 kernel (`conv_transposed_cpu`) and the GPU dispatcher (`conv_transposed_gpu`)
 in NHWC / RSFC, and the GPU again in NCHW / CFRS. Off NVIDIA the dispatcher
-runs bf16 NHWC shapes it can serve as stride-phase forward convolutions on
-the Apple M5 Neural Accelerators (`m5_mma` rows), filters equal to their
-stride as one GEMM on them (`m5_gemm` rows), and everything else on the
-native gather kernel; for bf16 the gather kernel is also timed on its own as
-the baseline. The GPU NHWC result is checked against the CPU result before
-its time is reported.
+runs NHWC shapes it can serve as stride-phase forward convolutions on the
+Apple M5 Neural Accelerators (`m5_mma` rows), filters equal to their stride
+as one GEMM on them (`m5_gemm` rows), and everything else on the native
+gather kernel. bf16 always takes the M5 paths; fp32 does unless
+`MODULAR_APPLE_M5_ALLOW_LOSSY_F32_MATMUL=0`, since the M5 MMA reads fp32 as
+fp19. The gather kernel is also timed on its own as the baseline. Each GPU
+NHWC result is checked before its time is reported.
 
 FLOPs count every multiply-add of the uncropped transposed convolution,
 `2 * N * H * W * C_in * C_out * R * S`, the same work the CPU kernel's
@@ -32,6 +33,7 @@ Usage:
         --cpu=False --max_runtime_secs=2
 """
 
+from std.os import getenv
 from std.benchmark import (
     Bench,
     BenchConfig,
@@ -85,8 +87,13 @@ def bench_conv_transpose[
     var gpu_path = "staged" if r * s * 4 * c <= 4096 else "global"
     # Mirrors the gates of the M5 Neural Accelerator path in the dispatcher.
     var min_taps = (r // stride) * (s // stride)
+    # fp32 takes the M5 paths under the default lossy-fp32 policy.
+    var m5_dtype = dtype == .bfloat16 or (
+        dtype == .float32
+        and getenv("MODULAR_APPLE_M5_ALLOW_LOSSY_F32_MATMUL", "1") != "0"
+    )
     var m5_mma = (
-        dtype == .bfloat16
+        m5_dtype
         and ctx.target.is_apple_gpu()
         and ctx.compute_capability() >= 5
         and r >= stride
@@ -96,7 +103,7 @@ def bench_conv_transpose[
     )
     # Mirrors the gates of the M5 GEMM path (filter equal to stride).
     var m5_gemm = (
-        dtype == .bfloat16
+        m5_dtype
         and ctx.target.is_apple_gpu()
         and ctx.compute_capability() >= 5
         and r == stride
@@ -108,10 +115,10 @@ def bench_conv_transpose[
     var m5_path = String(
         "m5_gemm" if m5_gemm else ("m5_mma" if m5_mma else gpu_path)
     )
-    # NCHW runs on channels-last copies from 32 input channels, or when the
-    # M5 polyphase path serves the shape; otherwise on the NCHW gather kernel.
+    # NCHW runs on channels-last copies from 32 input channels, or for bf16
+    # shapes the M5 polyphase path serves; otherwise on the NCHW gather kernel.
     var nchw_path = String("via_nhwc_", m5_path) if (
-        c >= 32 or m5_mma
+        c >= 32 or (m5_mma and dtype == .bfloat16)
     ) else gpu_path
     var shape_id = String(
         dtype,
@@ -325,7 +332,12 @@ def bench_conv_transpose[
                     "cpu_max_rel_err=",
                     cpu_rel,
                 )
-                if max_rel > (2e-2 if dtype == .bfloat16 else 1e-3):
+                # bf16 rounds to 8 mantissa bits; fp32 on the M5 paths reads
+                # fp19 inputs (10 bits); the other fp32 paths are exact.
+                var tolerance = 2e-2 if dtype == .bfloat16 else (
+                    5e-3 if (m5_mma or m5_gemm) else 1e-3
+                )
+                if max_rel > tolerance:
                     raise Error(
                         "GPU result differs from reference: " + shape_id
                     )
@@ -344,8 +356,8 @@ def bench_conv_transpose[
             [ThroughputMeasure(BenchMetric.flops, flops)],
         )
 
-        comptime if not channels_first and dtype == .bfloat16:
-            # The gather kernel alone, as the baseline for the M5 path.
+        comptime if not channels_first:
+            # The gather kernel alone, as the baseline for the M5 paths.
             var unit = 1
 
             @inline(.always)

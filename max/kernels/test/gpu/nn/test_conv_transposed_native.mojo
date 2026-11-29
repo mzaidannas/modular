@@ -27,6 +27,7 @@ from nn.conv.conv_transpose import (
     conv_transposed_gpu,
     conv_transposed_gpu_gather,
 )
+from std.os import setenv
 from std.testing import assert_almost_equal
 
 from std.utils.index import Index, IndexList
@@ -46,6 +47,7 @@ def test_conv_transposed_native[
     fused: Bool = False,
     channels_first: Bool = False,
     dtype: DType = DType.float32,
+    rtol: Float64 = 1e-4,
 ](ctx: DeviceContext) raises:
     """Compares the native gather kernel against the naive reference for one 2D
     transposed-convolution configuration.
@@ -66,6 +68,7 @@ def test_conv_transposed_native[
         channels_first: Whether the device tensors are NCHW with a CFRS
             filter instead of NHWC with an RSFC filter.
         dtype: Element type used throughout.
+        rtol: Relative tolerance against the reference.
 
     Args:
         ctx: Device context used to launch the kernel.
@@ -263,7 +266,7 @@ def test_conv_transposed_native[
                     assert_almost_equal(
                         output_ref[n, ho, wo, f] * Scalar[dtype](scale),
                         output_got.load[width=1](coord),
-                        rtol=1e-4,
+                        rtol=rtol,
                     )
     print("  Succeed")
 
@@ -508,6 +511,10 @@ def test_conv_transposed_bf16[
 
 
 def main() raises:
+    # Keep fp32 precise: on Apple M5 the Neural Accelerator paths truncate
+    # fp32 inputs to fp19 unless this is 0. The lossy section below re-enables
+    # it.
+    _ = setenv("MODULAR_APPLE_M5_ALLOW_LOSSY_F32_MATMUL", "0")
     with DeviceContext() as ctx:
         # Basic 1x1 in/out channel sweeps over stride / dilation / padding.
         test_conv_transposed_native[H=5, W=7, R=3, S=3](ctx)
@@ -765,5 +772,57 @@ def main() raises:
                 out_channels=16,
                 channels_first=True,
                 fused=True,
+            ](ctx)
+
+        # Lossy fp32 (the default): on M5 these take the Neural Accelerator
+        # paths, whose fp19 inputs keep 10 mantissa bits; elsewhere they are
+        # the precise kernels. Polyphase NHWC, plain and fused, NCHW, and a
+        # filter equal to its stride.
+        _ = setenv("MODULAR_APPLE_M5_ALLOW_LOSSY_F32_MATMUL", "1")
+        comptime if not ctx.target.is_nvidia_gpu():
+            test_conv_transposed_native[
+                H=8,
+                W=8,
+                R=4,
+                S=4,
+                in_channels=16,
+                out_channels=24,
+                N=2,
+                stride_val=2,
+                pad_val=1,
+                rtol=5e-3,
+            ](ctx)
+            test_conv_transposed_native[
+                H=1,
+                W=40,
+                R=1,
+                S=7,
+                in_channels=32,
+                out_channels=16,
+                fused=True,
+                rtol=5e-3,
+            ](ctx)
+            test_conv_transposed_native[
+                H=8,
+                W=8,
+                R=4,
+                S=4,
+                in_channels=40,
+                out_channels=12,
+                stride_val=2,
+                pad_val=1,
+                channels_first=True,
+                rtol=5e-3,
+            ](ctx)
+            test_conv_transposed_native[
+                H=6,
+                W=7,
+                R=2,
+                S=2,
+                in_channels=32,
+                out_channels=48,
+                N=2,
+                stride_val=2,
+                rtol=5e-3,
             ](ctx)
         print("All native conv_transpose tests passed.")
