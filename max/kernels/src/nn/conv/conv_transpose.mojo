@@ -13,15 +13,15 @@
 
 """Implements transposed convolution kernels for CPU and GPU backends.
 
-Includes direct register-tiled computation, filter packing, and a
-cuDNN-backed path for NVIDIA GPUs.
+Includes direct register-tiled computation, filter packing, a cuDNN-backed
+path for NVIDIA GPUs, and a native gather kernel for every other GPU.
 """
 
 from std.math import align_down, ceildiv
 
 from std.memory import ThinAllocation, alloc, dealloc
 from std.memory.alloc import Layout as AllocLayout
-from std.sys import align_of, simd_width_of
+from std.sys import align_of, simd_width_of, size_of
 
 from _cudnn.cnn_infer import (
     cudnnConvolutionBackwardData,
@@ -46,7 +46,9 @@ from max.algorithm import (
     elementwise,
     sync_parallelize,
 )
-from max.gpu.host import DeviceContext
+from max.gpu import block_dim, block_idx, grid_dim, thread_idx
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
+from max.gpu.sync import barrier
 from layout import (
     Coord,
     TensorLayout,
@@ -1735,6 +1737,8 @@ def conv_transposed_gpu[
     input_type: DType,
     filter_type: DType,
     output_type: DType,
+    channels_first: Bool = False,
+    filter_is_cfrs: Bool = False,
 ](
     output: TileTensor[mut=True, output_type, address_space=.GENERIC, ...],
     input: TileTensor[mut=False, input_type, address_space=.GENERIC, ...],
@@ -1746,13 +1750,19 @@ def conv_transposed_gpu[
 ) raises:
     """Runs a transposed convolution on the GPU.
 
-    The geometries `conv_dgrad_fp32` serves run on its dedicated B200 kernel;
-    cuDNN's backward-data is the fallback for every other convolution.
+    On NVIDIA, the geometries `conv_dgrad_fp32` serves run on its dedicated
+    B200 kernel and cuDNN's backward-data is the fallback for every other
+    convolution. Every other GPU (Apple silicon, AMD) runs the native gather
+    kernel, which needs no vendor library.
 
     Parameters:
         input_type: Element type of the input tensor.
         filter_type: Element type of the filter tensor.
         output_type: Element type of the output tensor.
+        channels_first: Whether the input and output are NCHW, not NHWC.
+            Read only by the native gather kernel; cuDNN takes NCHW.
+        filter_is_cfrs: Whether the filter is CFRS, not RSFC. Read only by
+            the native gather kernel; cuDNN takes CFRS.
 
     Args:
         output: Output tensor that receives the transposed convolution result.
@@ -1760,11 +1770,52 @@ def conv_transposed_gpu[
         filter: Filter tensor in RSFC layout.
         stride: Stride along each spatial axis.
         dilation: Dilation value along each spatial axis of the filter.
-        padding: Padding along each spatial axis.
-        ctx: Device context used to access the cuDNN handle and device buffers.
+        padding: Lower padding along each spatial axis.
+        ctx: Device context used to launch the kernel.
     """
-    comptime if input.rank == 4:
-        if conv_dgrad_fp32(
+    comptime if not ctx.target.is_nvidia_gpu():
+
+        @inline(.always)
+        def store[
+            dtype: DType, width: SIMDLength, alignment: Int = 1
+        ](coords: Coord, val: SIMD[dtype, width]) {var output}:
+            output.store[width=Int(width), alignment=alignment](
+                coords, val.cast[output_type]()
+            )
+
+        conv_transposed_gpu_gather[
+            output_type,
+            channels_first=channels_first,
+            filter_is_cfrs=filter_is_cfrs,
+        ](
+            input,
+            filter,
+            Coord(
+                Int(output.dim[0]()),
+                Int(output.dim[1]()),
+                Int(output.dim[2]()),
+                Int(output.dim[3]()),
+            ),
+            _int_coord[2](stride),
+            _int_coord[2](dilation),
+            _int_coord[2](padding),
+            store,
+            ctx,
+        )
+    else:
+        comptime if input.rank == 4:
+            if conv_dgrad_fp32(
+                input,
+                filter,
+                output,
+                _int_coord[2](stride),
+                _int_coord[2](dilation),
+                _int_coord[2](padding),
+                ctx,
+            ):
+                return
+
+        conv_transposed_cudnn[input_type, filter_type, output_type](
             input,
             filter,
             output,
@@ -1772,18 +1823,7 @@ def conv_transposed_gpu[
             _int_coord[2](dilation),
             _int_coord[2](padding),
             ctx,
-        ):
-            return
-
-    conv_transposed_cudnn[input_type, filter_type, output_type](
-        input,
-        filter,
-        output,
-        _int_coord[2](stride),
-        _int_coord[2](dilation),
-        _int_coord[2](padding),
-        ctx,
-    )
+        )
 
 
 def conv_transposed_gpu[
@@ -1793,6 +1833,8 @@ def conv_transposed_gpu[
     input_type: DType,
     filter_type: DType,
     output_type: DType,
+    channels_first: Bool = False,
+    filter_is_cfrs: Bool = False,
 ](
     output_layout: OutputLayoutType,
     input: TileTensor[mut=False, input_type, address_space=.GENERIC, ...],
@@ -1808,11 +1850,12 @@ def conv_transposed_gpu[
 
     The same convolution as the overload that takes `output`, for a caller
     whose epilogue owns every write, such as a graph op whose output is fused.
-    The geometries `conv_dgrad_fp32` serves apply the epilogue in the kernel's
-    store, once per output element. cuDNN is the fallback for every other
-    convolution: it writes into a temporary buffer and a separate elementwise
-    pass feeds it to `elementwise_epilogue`. The output is given as a layout,
-    so the kernel never sees a pointer it could write through.
+    Off NVIDIA, the native gather kernel applies the epilogue in its store. On
+    NVIDIA, the geometries `conv_dgrad_fp32` serves apply the epilogue in the
+    kernel's store, once per output element. cuDNN is the fallback for every
+    other convolution: it writes into a temporary buffer and a separate
+    elementwise pass feeds it to `elementwise_epilogue`. The output is given as
+    a layout, so the kernel never sees a pointer it could write through.
 
     Parameters:
         EpilogueFnType: Type of `elementwise_epilogue` (inferred).
@@ -1820,6 +1863,10 @@ def conv_transposed_gpu[
         input_type: Element type of the input tensor.
         filter_type: Element type of the filter tensor.
         output_type: Element type of the output values.
+        channels_first: Whether the input and output are NCHW, not NHWC.
+            Read only by the native gather kernel; cuDNN takes NCHW.
+        filter_is_cfrs: Whether the filter is CFRS, not RSFC. Read only by
+            the native gather kernel; cuDNN takes CFRS.
 
     Args:
         output_layout: Layout of the output; only its shape is read.
@@ -1832,6 +1879,31 @@ def conv_transposed_gpu[
             output value.
         ctx: Device context used to access the cuDNN handle and device buffers.
     """
+    comptime if not ctx.target.is_nvidia_gpu():
+        comptime assert (
+            OutputLayoutType.rank == 4
+        ), "the native GPU conv_transpose supports rank-4 (2D) outputs only"
+        conv_transposed_gpu_gather[
+            output_type,
+            channels_first=channels_first,
+            filter_is_cfrs=filter_is_cfrs,
+        ](
+            input,
+            filter,
+            Coord(
+                Int(output_layout.shape[0]().value()),
+                Int(output_layout.shape[1]().value()),
+                Int(output_layout.shape[2]().value()),
+                Int(output_layout.shape[3]().value()),
+            ),
+            _int_coord[2](stride),
+            _int_coord[2](dilation),
+            _int_coord[2](padding),
+            elementwise_epilogue,
+            ctx,
+        )
+        return
+
     comptime if input.rank == 4 and OutputLayoutType.rank == 4:
         if conv_dgrad_fp32[output_type=output_type](
             input,
@@ -2039,3 +2111,448 @@ def conv_transposed_cudnn[
         _conv_transposed_cudnn(
             input, filter, output, stride, dilation, padding, ctx
         )
+
+
+# ===----------------------------------------------------------------------=== #
+# Native Gather-Based Transposed Convolution GPU Kernel                        #
+# ===----------------------------------------------------------------------=== #
+#
+# The GPU path for backends without cuDNN (Apple silicon, AMD). Unlike the
+# scatter formulation in `conv_transpose_naive`, where each input point sprays
+# into an overlapping output window and would need atomics, this kernel is a
+# gather: a thread owns one output location `(n, ho, wo)` and a tile of
+# `_GATHER_MICRO_F` output channels, and sums the input and filter taps that map
+# onto it. Every output element has one writer, so there are no atomics and no
+# zeroing pass.
+#
+# Layouts match the rest of this file: input `NHWC`, filter `RSFC`
+# (R, S, F = output channels, C = input channels), output `NHWC`.
+#
+# - Polyphase taps: with dilation 1, the filter rows that reach output row `ho`
+#   are an arithmetic sequence with step `stride`, so the tap loops visit only
+#   live taps and carry no bounds checks. Dilated axes keep a guarded scan.
+# - The contraction runs over the contiguous `C` axis with SIMD loads and a
+#   scalar tail for `C % simd_width`.
+# - Register tiling over `F`: each input channel vector is loaded once per tap
+#   and reused across the thread's output-channel tile.
+# - Shared-memory staging: a block owns one output-channel tile, so when the
+#   filter slice for that tile fits in `_GATHER_SMEM_CAP` the block stages it
+#   once and every thread reads it from threadgroup memory.
+
+comptime _GATHER_MICRO_F = 4
+"""Output channels each thread accumulates."""
+comptime _GATHER_BLOCK_SIZE = 256
+comptime _GATHER_SMEM_CAP = 4096
+"""Filter-slice elements of the accumulation type a block may stage (16 KiB of
+float32), within the 32 KiB threadgroup budget of Apple GPUs."""
+
+
+@inline(.always)
+def _live_taps(
+    o: Int, stride: Int, dilation: Int, extent: Int, taps: Int
+) -> Tuple[Int, Int, Int]:
+    """Returns the `(first, last, step)` filter taps to visit along one axis.
+
+    With dilation 1, a tap `r` reaches padded output coordinate `o` exactly
+    when `o - r >= 0`, `(o - r) % stride == 0` and `(o - r) / stride < extent`,
+    so the live taps are an arithmetic sequence with step `stride` and need no
+    further check. A dilated axis scans every tap and checks each with
+    `_tap_hits`.
+    """
+    if dilation != 1:
+        return (0, taps - 1, 1)
+    var first_base = max(0, o - (extent - 1) * stride)
+    return (
+        first_base + (o - first_base) % stride,
+        min(taps - 1, o),
+        stride,
+    )
+
+
+@inline(.always)
+def _tap_hits(num: Int, stride: Int, extent: Int) -> Bool:
+    return num >= 0 and num % stride == 0 and num // stride < extent
+
+
+@inline(.always)
+def _activation_coord[
+    channels_first: Bool
+](n: Int, h: Int, w: Int, c: Int) -> Coord[Int, Int, Int, Int]:
+    """Returns the coordinate of `(n, h, w, c)` in an NHWC or NCHW tensor."""
+    comptime if channels_first:
+        return Coord(n, c, h, w)
+    else:
+        return Coord(n, h, w, c)
+
+
+@inline(.always)
+def _filter_coord[
+    filter_is_cfrs: Bool
+](r: Int, s: Int, f: Int, c: Int) -> Coord[Int, Int, Int, Int]:
+    """Returns the coordinate of tap `(r, s)`, output channel `f` and input
+    channel `c` in an RSFC or CFRS filter."""
+    comptime if filter_is_cfrs:
+        return Coord(c, f, r, s)
+    else:
+        return Coord(r, s, f, c)
+
+
+@__name(
+    t"conv_transpose_gather_2d_{input_type}_{filter_type}_{output_type}_nchw_{channels_first}_cfrs_{filter_is_cfrs}_staged_{staged}"
+)
+def _conv_transpose_gather_2d_kernel[
+    input_layout: TensorLayout,
+    filter_layout: TensorLayout,
+    input_origin: ImmOrigin,
+    filter_origin: ImmOrigin,
+    input_type: DType,
+    filter_type: DType,
+    output_type: DType,
+    EpilogueFnType: ConvSimdEpilogueFn,
+    InputEngine: TensorEngine,
+    FilterEngine: TensorEngine,
+    channels_first: Bool,
+    filter_is_cfrs: Bool,
+    staged: Bool,
+](
+    input: TileTensor[
+        input_type, input_layout, input_origin, Engine=InputEngine
+    ],
+    filter: TileTensor[
+        filter_type, filter_layout, filter_origin, Engine=FilterEngine
+    ],
+    output_shape: Coord[Int, Int, Int, Int],
+    stride: Coord[Int, Int],
+    dilation: Coord[Int, Int],
+    padding: Coord[Int, Int],
+    epilogue_fn: EpilogueFnType,
+):
+    """Gather-based 2D transposed convolution.
+
+    `block_idx.y` selects the block's output-channel tile; the x dimension
+    walks the `N * HO * WO` output locations with a grid-stride loop. The
+    contraction runs SIMD-wide over input channels only where they are
+    contiguous: a channels-last input, and an RSFC or staged filter.
+
+    Parameters:
+        input_layout: Memory layout of the input tensor.
+        filter_layout: Memory layout of the filter tensor.
+        input_origin: Origin of the input tensor.
+        filter_origin: Origin of the filter tensor.
+        input_type: Element type of the input tensor.
+        filter_type: Element type of the filter tensor.
+        output_type: Element type of the output values.
+        EpilogueFnType: Type of `epilogue_fn`.
+        InputEngine: Storage engine of the input tensor.
+        FilterEngine: Storage engine of the filter tensor.
+        channels_first: Whether the input and output are NCHW, not NHWC.
+        filter_is_cfrs: Whether the filter is CFRS, not RSFC.
+        staged: Whether the block stages its filter slice in shared memory;
+            the host sets it only when the slice fits in `_GATHER_SMEM_CAP`.
+
+    Args:
+        input: Input tensor in NHWC or NCHW layout.
+        filter: Filter tensor in RSFC or CFRS layout.
+        output_shape: Output extents `(N, HO, WO, F)`, whatever the layout.
+        stride: Stride along the height and width.
+        dilation: Dilation along the height and width.
+        padding: Lower padding along the height and width.
+        epilogue_fn: Stores each output value with its coordinate in the
+            output's own layout.
+    """
+    comptime acc_type = (
+        DType.float32 if output_type.is_floating_point() else output_type
+    )
+    comptime simd_size = simd_width_of[acc_type]() if (
+        not channels_first and (staged or not filter_is_cfrs)
+    ) else 1
+    comptime micro_f = _GATHER_MICRO_F
+    comptime input_align = align_of[input_type]()
+    comptime filter_align = align_of[filter_type]()
+    comptime acc_align = align_of[acc_type]()
+
+    var N = Int(input.dim[0]())
+    var H = Int(input.dim[2 if channels_first else 1]())
+    var W = Int(input.dim[3 if channels_first else 2]())
+    var C = Int(input.dim[1 if channels_first else 3]())
+    var R = Int(filter.dim[2 if filter_is_cfrs else 0]())
+    var S = Int(filter.dim[3 if filter_is_cfrs else 1]())
+    var HO = Int(output_shape[1])
+    var WO = Int(output_shape[2])
+    var F = Int(output_shape[3])
+
+    var stride_h = Int(stride[0])
+    var stride_w = Int(stride[1])
+    var dil_h = Int(dilation[0])
+    var dil_w = Int(dilation[1])
+    var pad_h = Int(padding[0])
+    var pad_w = Int(padding[1])
+
+    var f0 = Int(block_idx.y) * micro_f
+
+    # Shared layout of the staged slice: `[(r * S + s) * micro_f * C + jf * C
+    # + c]`, cast to the accumulation type and zero past `F`, so the
+    # contraction reads it without a channel guard.
+    @__address_space(.SHARED)
+    var smem_storage = Array[
+        Scalar[acc_type], _GATHER_SMEM_CAP if staged else 1
+    ](uninitialized=True)
+    var smem = smem_storage.unsafe_ptr()
+
+    comptime if staged:
+        var slice_elems = R * S * micro_f * C
+        var t = Int(thread_idx.x)
+        while t < slice_elems:
+            var rest, c = divmod(t, C)
+            var tap, jf = divmod(rest, micro_f)
+            var r, s = divmod(tap, S)
+            var val = Scalar[acc_type](0)
+            if f0 + jf < F:
+                val = filter.load[width=1, alignment=filter_align](
+                    _filter_coord[filter_is_cfrs](r, s, f0 + jf, c)
+                ).cast[acc_type]()
+            smem.unsafe_store(t, val)
+            t += Int(block_dim.x)
+        barrier()
+
+    var spatial = N * HO * WO
+    var sp = Int(block_idx.x) * Int(block_dim.x) + Int(thread_idx.x)
+    var sp_step = Int(grid_dim.x) * Int(block_dim.x)
+    while sp < spatial:
+        var rest, wo = divmod(sp, WO)
+        var n, ho = divmod(rest, HO)
+
+        var vacc = Array[SIMD[acc_type, simd_size], micro_f](
+            fill=SIMD[acc_type, simd_size](0)
+        )
+        var sacc = Array[Scalar[acc_type], micro_f](fill=Scalar[acc_type](0))
+
+        var r_first, r_last, r_step = _live_taps(
+            ho + pad_h, stride_h, dil_h, H, R
+        )
+        var s_first, s_last, s_step = _live_taps(
+            wo + pad_w, stride_w, dil_w, W, S
+        )
+
+        var r = r_first
+        while r <= r_last:
+            var hnum = ho + pad_h - r * dil_h
+            if dil_h == 1 or _tap_hits(hnum, stride_h, H):
+                var h = hnum // stride_h
+                var s = s_first
+                while s <= s_last:
+                    var wnum = wo + pad_w - s * dil_w
+                    if dil_w == 1 or _tap_hits(wnum, stride_w, W):
+                        var w = wnum // stride_w
+                        var smem_base = (r * S + s) * micro_f * C
+
+                        var c = 0
+                        while c + simd_size <= C:
+                            var xv = input.load[
+                                width=simd_size, alignment=input_align
+                            ](
+                                _activation_coord[channels_first](n, h, w, c)
+                            ).cast[
+                                acc_type
+                            ]()
+                            comptime for jf in range(micro_f):
+                                comptime if staged:
+                                    var wv = smem.unsafe_load[
+                                        width=simd_size, alignment=acc_align
+                                    ](smem_base + jf * C + c)
+                                    vacc[jf] = xv.fma(wv, vacc[jf])
+                                else:
+                                    if f0 + jf < F:
+                                        var wv = filter.load[
+                                            width=simd_size,
+                                            alignment=filter_align,
+                                        ](
+                                            _filter_coord[filter_is_cfrs](
+                                                r, s, f0 + jf, c
+                                            )
+                                        ).cast[
+                                            acc_type
+                                        ]()
+                                        vacc[jf] = xv.fma(wv, vacc[jf])
+                            c += simd_size
+
+                        while c < C:
+                            var xs = input.load[width=1, alignment=input_align](
+                                _activation_coord[channels_first](n, h, w, c)
+                            ).cast[acc_type]()
+                            comptime for jf in range(micro_f):
+                                comptime if staged:
+                                    sacc[jf] += xs * smem.unsafe_load(
+                                        smem_base + jf * C + c
+                                    )
+                                else:
+                                    if f0 + jf < F:
+                                        sacc[jf] += (
+                                            xs
+                                            * filter.load[
+                                                width=1,
+                                                alignment=filter_align,
+                                            ](
+                                                _filter_coord[filter_is_cfrs](
+                                                    r, s, f0 + jf, c
+                                                )
+                                            ).cast[
+                                                acc_type
+                                            ]()
+                                        )
+                            c += 1
+                    s += s_step
+            r += r_step
+
+        # In NHWC the tile's channels are contiguous, so a full tile is one
+        # epilogue call; NCHW and the ragged edge of `F` go channel by channel.
+        comptime if not channels_first:
+            if f0 + micro_f <= F:
+                var run = SIMD[output_type, micro_f]()
+                comptime for jf in range(micro_f):
+                    run[jf] = (vacc[jf].reduce_add() + sacc[jf]).cast[
+                        output_type
+                    ]()
+                epilogue_fn[alignment=size_of[output_type]()](
+                    (n, ho, wo, f0), run
+                )
+                sp += sp_step
+                continue
+
+        comptime for jf in range(micro_f):
+            if f0 + jf < F:
+                epilogue_fn(
+                    _activation_coord[channels_first](n, ho, wo, f0 + jf),
+                    (vacc[jf].reduce_add() + sacc[jf]).cast[output_type](),
+                )
+
+        sp += sp_step
+
+
+def conv_transposed_gpu_gather[
+    EpilogueFnType: ConvSimdEpilogueFn,
+    //,
+    output_type: DType,
+    channels_first: Bool = False,
+    filter_is_cfrs: Bool = False,
+](
+    input: TileTensor[mut=False, address_space=.GENERIC, ...],
+    filter: TileTensor[mut=False, address_space=.GENERIC, ...],
+    output_shape: Coord[Int, Int, Int, Int],
+    stride: Coord[Int, Int],
+    dilation: Coord[Int, Int],
+    padding: Coord[Int, Int],
+    epilogue_fn: EpilogueFnType,
+    ctx: DeviceContext,
+) raises:
+    """Runs a 2D transposed convolution on any GPU with the native gather
+    kernel and hands every output value to `epilogue_fn`.
+
+    This is the vendor-neutral counterpart to the cuDNN path: it needs no
+    vendor library, so it runs on Apple silicon, AMD, or any GPU
+    `DeviceContext` supports. The filter is read unpacked.
+
+    Parameters:
+        EpilogueFnType: Type of `epilogue_fn` (inferred).
+        output_type: Element type of the output values.
+        channels_first: Whether the input and output are NCHW, not NHWC.
+        filter_is_cfrs: Whether the filter is CFRS (`[C_in, C_out, R, S]`),
+            not RSFC (`[R, S, C_out, C_in]`).
+
+    Args:
+        input: Input tensor in NHWC or NCHW layout.
+        filter: Filter tensor in RSFC or CFRS layout.
+        output_shape: Output shape in the output's own layout.
+        stride: Stride along the height and width.
+        dilation: Dilation along the height and width.
+        padding: Lower padding along the height and width.
+        epilogue_fn: Stores each output value with its coordinate in the
+            output's layout. For NHWC it may be called with a run of
+            consecutive output channels and must honor its `alignment`
+            parameter.
+        ctx: Device context used to launch the kernel.
+
+    Raises:
+        If the launch fails.
+    """
+    comptime assert (
+        input.flat_rank == 4 and filter.flat_rank == 4
+    ), "the native GPU conv_transpose supports rank-4 (2D) inputs only"
+
+    # The kernel takes the extents as `(N, HO, WO, F)` whatever the layout.
+    var extents = Coord(
+        Int(output_shape[0]),
+        Int(output_shape[2 if channels_first else 1]),
+        Int(output_shape[3 if channels_first else 2]),
+        Int(output_shape[1 if channels_first else 3]),
+    )
+    var spatial = Int(extents[0]) * Int(extents[1]) * Int(extents[2])
+    var num_f_tiles = ceildiv(Int(extents[3]), _GATHER_MICRO_F)
+    if spatial == 0 or num_f_tiles == 0:
+        return
+
+    var config = GridBlockLaunchConfig(
+        grid_dim=(ceildiv(spatial, _GATHER_BLOCK_SIZE), num_f_tiles),
+        block_dim=_GATHER_BLOCK_SIZE,
+    )
+    var slice_elems = (
+        Int(filter.dim[2 if filter_is_cfrs else 0]())
+        * Int(filter.dim[3 if filter_is_cfrs else 1]())
+        * _GATHER_MICRO_F
+        * Int(input.dim[1 if channels_first else 3]())
+    )
+
+    comptime staged_kernel = _conv_transpose_gather_2d_kernel[
+        input.LayoutType,
+        filter.LayoutType,
+        ImmOrigin(input.origin),
+        ImmOrigin(filter.origin),
+        input.dtype,
+        filter.dtype,
+        output_type,
+        EpilogueFnType,
+        input.Engine,
+        filter.Engine,
+        channels_first,
+        filter_is_cfrs,
+        staged=True,
+    ]
+    comptime global_kernel = _conv_transpose_gather_2d_kernel[
+        input.LayoutType,
+        filter.LayoutType,
+        ImmOrigin(input.origin),
+        ImmOrigin(filter.origin),
+        input.dtype,
+        filter.dtype,
+        output_type,
+        EpilogueFnType,
+        input.Engine,
+        filter.Engine,
+        channels_first,
+        filter_is_cfrs,
+        staged=False,
+    ]
+
+    if slice_elems <= _GATHER_SMEM_CAP:
+        ctx.enqueue_function[staged_kernel](
+            input.as_imm(),
+            filter.as_imm(),
+            extents,
+            stride,
+            dilation,
+            padding,
+            execution_config=config,
+            host_args=(epilogue_fn,),
+        )
+    else:
+        ctx.enqueue_function[global_kernel](
+            input.as_imm(),
+            filter.as_imm(),
+            extents,
+            stride,
+            dilation,
+            padding,
+            execution_config=config,
+            host_args=(epilogue_fn,),
+        )
+

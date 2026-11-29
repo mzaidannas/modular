@@ -1211,7 +1211,7 @@ struct ConvTransposeCPU:
 
 
 # Shared by both `ConvTransposeGPU.execute` overloads: validates the attributes
-# and returns the stride, dilation, and padding cuDNN takes.
+# and returns the stride, dilation, and lower padding the GPU kernels take.
 def _conv_transpose_gpu_attrs[
     filter_layout: StaticString
 ](
@@ -1228,10 +1228,10 @@ def _conv_transpose_gpu_attrs[
 ]:
     comptime assert (
         input.rank == 4 and filter.rank == 4
-    ), "only rank 4 tensor is supported on cuda gpu"
+    ), "only rank 4 tensor is supported on gpu"
     comptime assert (
         filter_layout != "FRSCf" and filter_layout != "FQRSCf"
-    ), "only unpacked filter is supported on cuda gpu"
+    ), "only unpacked filter is supported on gpu"
     comptime spatial_rank = input.rank - 2
 
     _check_conv_transpose_attrs[spatial_rank](
@@ -1262,6 +1262,8 @@ struct ConvTransposeGPU:
 
     On NVIDIA, `conv_transposed_gpu` runs the dedicated `conv_dgrad_fp32`
     kernel where it serves the geometry and falls back to cuDNN otherwise.
+    Every other GPU runs the native gather kernel, which applies the fused
+    epilogue in its own store, with no scratch buffer.
     """
 
     @staticmethod
@@ -1316,7 +1318,13 @@ struct ConvTransposeGPU:
             paddings.to_tile_tensor(),
             output_paddings.to_tile_tensor(),
         )
-        conv_transposed_gpu[type_of(input).dtype, type_of(filter).dtype, dtype](
+        conv_transposed_gpu[
+            type_of(input).dtype,
+            type_of(filter).dtype,
+            dtype,
+            channels_first=input_layout == "NCHW",
+            filter_is_cfrs=filter_layout == "CFRS",
+        ](
             row_major(output.shape()),
             input_tt,
             filter_tt,
@@ -1361,7 +1369,11 @@ struct ConvTransposeGPU:
             output_paddings.to_tile_tensor(),
         )
         conv_transposed_gpu[
-            type_of(input).dtype, type_of(filter).dtype, type_of(output).dtype
+            type_of(input).dtype,
+            type_of(filter).dtype,
+            type_of(output).dtype,
+            channels_first=input_layout == "NCHW",
+            filter_is_cfrs=filter_layout == "CFRS",
         ](
             output.to_tile_tensor(),
             input_tt,
