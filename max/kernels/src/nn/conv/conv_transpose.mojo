@@ -2634,6 +2634,41 @@ def _conv_transpose_phase_filter_kernel[
     )
 
 
+def _apple_mma_serves[
+    dtype: DType
+](
+    ctx: DeviceContext,
+    R: Int,
+    S: Int,
+    C: Int,
+    stride: Coord[Int, Int],
+    dilation: Coord[Int, Int],
+) raises -> Bool:
+    """Returns whether `_conv_transposed_gpu_apple_mma` serves a transposed
+    convolution of an NHWC `dtype` input with `C` channels and an `R x S`
+    filter.
+
+    It needs a bf16 input on an Apple M5 or newer, dilation 1, and every
+    stride phase with at least two taps and 16 taps times input channels. The
+    shortest phase has `floor(R / s_h) x floor(S / s_w)` taps.
+    """
+    comptime if not (ctx.target.is_apple_gpu() and dtype == .bfloat16):
+        return False
+    else:
+        if Int(dilation[0]) != 1 or Int(dilation[1]) != 1:
+            return False
+        var stride_h = Int(stride[0])
+        var stride_w = Int(stride[1])
+        var min_taps = (R // stride_h) * (S // stride_w)
+        return (
+            R >= stride_h
+            and S >= stride_w
+            and min_taps >= 2
+            and min_taps * C >= 16
+            and ctx.compute_capability() >= 5
+        )
+
+
 def _conv_transposed_gpu_apple_mma[
     EpilogueFnType: ConvSimdEpilogueFn,
     //,
@@ -2653,10 +2688,8 @@ def _conv_transposed_gpu_apple_mma[
     """Runs a 2D transposed convolution as stride-phase forward convolutions on
     the Apple M5 Neural Accelerators.
 
-    Returns False, with nothing enqueued, unless every phase is one the M5
-    fused conv serves: bf16 NHWC input on an M5 or newer, dilation 1, and
-    every phase with more than one tap and at least 16 taps times input
-    channels. The shortest phase has `floor(R / s_h) x floor(S / s_w)` taps.
+    Returns False, with nothing enqueued, unless `_apple_mma_serves` accepts
+    the shape and the input is NHWC.
 
     Parameters:
         EpilogueFnType: Type of `epilogue_fn` (inferred).
@@ -2694,11 +2727,6 @@ def _conv_transposed_gpu_apple_mma[
             dispatch_fused_im2col_conv2d_apple,
         )
 
-        if Int(dilation[0]) != 1 or Int(dilation[1]) != 1:
-            return False
-        if ctx.compute_capability() < 5:
-            return False
-
         var N = Int(input.dim[0]())
         var H = Int(input.dim[1]())
         var W = Int(input.dim[2]())
@@ -2713,13 +2741,8 @@ def _conv_transposed_gpu_apple_mma[
         var pad_h = Int(padding[0])
         var pad_w = Int(padding[1])
 
-        var min_taps = (R // stride_h) * (S // stride_w)
-        if (
-            R < stride_h
-            or S < stride_w
-            or min_taps < 2
-            or min_taps * C < 16
-            or N * HO * WO * F == 0
+        if N * HO * WO * F == 0 or not _apple_mma_serves[input.dtype](
+            ctx, R, S, C, stride, dilation
         ):
             return False
 
@@ -2811,6 +2834,190 @@ def _conv_transposed_gpu_apple_mma[
         return True
 
 
+@__name(t"conv_transpose_to_channels_last_{dtype}_filter_{is_filter}")
+def _conv_transpose_to_channels_last_kernel[
+    dtype: DType,
+    is_filter: Bool,
+    SrcLayoutType: TensorLayout,
+    src_origin: ImmOrigin,
+    SrcEngine: TensorEngine,
+    DstLayoutType: TensorLayout,
+    dst_origin: MutOrigin,
+    DstEngine: TensorEngine,
+](
+    src: TileTensor[dtype, SrcLayoutType, src_origin, Engine=SrcEngine],
+    dst: TileTensor[dtype, DstLayoutType, dst_origin, Engine=DstEngine],
+):
+    """Copies an NCHW activation to NHWC, or a CFRS filter to RSFC.
+
+    One thread per destination element, so the stores are contiguous.
+
+    Parameters:
+        dtype: Element type of both tensors.
+        is_filter: Whether `src` is a CFRS filter rather than an NCHW
+            activation.
+        SrcLayoutType: Memory layout of `src`.
+        src_origin: Origin of `src`.
+        SrcEngine: Storage engine of `src`.
+        DstLayoutType: Memory layout of `dst`.
+        dst_origin: Origin of `dst`.
+        DstEngine: Storage engine of `dst`.
+
+    Args:
+        src: Channels-first source tensor.
+        dst: Channels-last destination tensor.
+    """
+    var d1 = Int(dst.dim[1]())
+    var d2 = Int(dst.dim[2]())
+    var d3 = Int(dst.dim[3]())
+    var i = Int(global_idx.x)
+    if i >= Int(dst.dim[0]()) * d1 * d2 * d3:
+        return
+    var rest, x3 = divmod(i, d3)
+    var rest2, x2 = divmod(rest, d2)
+    var x0, x1 = divmod(rest2, d1)
+    comptime if is_filter:
+        # dst (r, s, f, c) <- src (c, f, r, s)
+        dst.store(
+            Coord(x0, x1, x2, x3), src.load[width=1](Coord(x3, x2, x0, x1))
+        )
+    else:
+        # dst (n, h, w, c) <- src (n, c, h, w)
+        dst.store(
+            Coord(x0, x1, x2, x3), src.load[width=1](Coord(x0, x3, x1, x2))
+        )
+
+
+def _conv_transposed_gpu_via_channels_last[
+    EpilogueFnType: ConvSimdEpilogueFn,
+    //,
+    output_type: DType,
+](
+    input: TileTensor[mut=False, address_space=.GENERIC, ...],
+    filter: TileTensor[mut=False, address_space=.GENERIC, ...],
+    output_shape: Coord[Int, Int, Int, Int],
+    stride: Coord[Int, Int],
+    dilation: Coord[Int, Int],
+    padding: Coord[Int, Int],
+    epilogue_fn: EpilogueFnType,
+    ctx: DeviceContext,
+) raises:
+    """Runs an NCHW / CFRS transposed convolution on the NHWC / RSFC path.
+
+    The input and filter are copied channels-last into scratch, so the
+    convolution gets SIMD channel loads, or the M5 Neural Accelerators for
+    bf16, and the epilogue stores each NHWC result at its NCHW coordinate.
+
+    Parameters:
+        EpilogueFnType: Type of `epilogue_fn` (inferred).
+        output_type: Element type of the output values.
+
+    Args:
+        input: Input tensor in NCHW layout.
+        filter: Filter tensor in CFRS layout.
+        output_shape: Output shape `(N, C_out, HO, WO)`.
+        stride: Stride along the height and width.
+        dilation: Dilation along the height and width.
+        padding: Lower padding along the height and width.
+        epilogue_fn: Stores each output value with its NCHW coordinate.
+        ctx: Device context used to launch the kernels.
+
+    Raises:
+        If a launch fails.
+    """
+    var N = Int(input.dim[0]())
+    var C = Int(input.dim[1]())
+    var H = Int(input.dim[2]())
+    var W = Int(input.dim[3]())
+    var F = Int(filter.dim[1]())
+    var R = Int(filter.dim[2]())
+    var S = Int(filter.dim[3]())
+
+    var input_buf = ctx.enqueue_create_buffer[input.dtype](N * H * W * C)
+    var filter_buf = ctx.enqueue_create_buffer[filter.dtype](R * S * F * C)
+    var input_nhwc = TileTensor(input_buf.unsafe_ptr(), row_major(N, H, W, C))
+    var filter_rsfc = TileTensor(filter_buf.unsafe_ptr(), row_major(R, S, F, C))
+
+    comptime input_kernel = _conv_transpose_to_channels_last_kernel[
+        input.dtype,
+        False,
+        input.LayoutType,
+        ImmOrigin(input.origin),
+        input.Engine,
+        input_nhwc.LayoutType,
+        input_nhwc.origin,
+        input_nhwc.Engine,
+    ]
+    ctx.enqueue_function[input_kernel](
+        input.as_imm(),
+        input_nhwc,
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=ceildiv(N * H * W * C, 256), block_dim=256
+        ),
+    )
+    comptime filter_kernel = _conv_transpose_to_channels_last_kernel[
+        filter.dtype,
+        True,
+        filter.LayoutType,
+        ImmOrigin(filter.origin),
+        filter.Engine,
+        filter_rsfc.LayoutType,
+        filter_rsfc.origin,
+        filter_rsfc.Engine,
+    ]
+    ctx.enqueue_function[filter_kernel](
+        filter.as_imm(),
+        filter_rsfc,
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=ceildiv(R * S * F * C, 256), block_dim=256
+        ),
+    )
+
+    # The NHWC kernels hand the epilogue runs of consecutive channels; in
+    # NCHW those are `HO * WO` apart, so each lane is stored on its own.
+    # Neighbouring threads own neighbouring `wo`, so the stores coalesce.
+    @inline(.always)
+    def nchw_store[
+        _dtype: DType, _width: SIMDLength, alignment: Int = 1
+    ](coords: Coord, val: SIMD[_dtype, _width]) {var epilogue_fn}:
+        comptime for lane in range(Int(_width)):
+            epilogue_fn(
+                (
+                    Int(coords[0]),
+                    Int(coords[3]) + lane,
+                    Int(coords[1]),
+                    Int(coords[2]),
+                ),
+                val[lane],
+            )
+
+    _conv_transposed_gpu_portable[output_type](
+        input_nhwc.as_imm(),
+        filter_rsfc.as_imm(),
+        Coord(
+            Int(output_shape[0]),
+            Int(output_shape[2]),
+            Int(output_shape[3]),
+            Int(output_shape[1]),
+        ),
+        stride,
+        dilation,
+        padding,
+        nchw_store,
+        ctx,
+    )
+
+    _ = input_buf^
+    _ = filter_buf^
+
+
+comptime _CHANNELS_LAST_MIN_CHANNELS = 32
+"""Input channels from which an NCHW transposed convolution runs faster
+through channels-last copies than on the NCHW gather kernel. Below it the
+NCHW kernel's coalesced loads across threads win; on an M5, bf16 shapes the
+Neural Accelerators serve always take the copies."""
+
+
 def _conv_transposed_gpu_portable[
     EpilogueFnType: ConvSimdEpilogueFn,
     //,
@@ -2829,7 +3036,8 @@ def _conv_transposed_gpu_portable[
 ) raises:
     """Runs a 2D transposed convolution off NVIDIA: on the M5 Neural
     Accelerators where `_conv_transposed_gpu_apple_mma` serves the shape, and
-    on the native gather kernel otherwise.
+    on the native gather kernel otherwise. NCHW inputs with enough channels,
+    or that the M5 path serves, run on channels-last copies.
 
     Parameters:
         EpilogueFnType: Type of `epilogue_fn` (inferred).
@@ -2851,6 +3059,23 @@ def _conv_transposed_gpu_portable[
     Raises:
         If a launch fails.
     """
+    comptime if channels_first and filter_is_cfrs:
+        var C = Int(input.dim[1]())
+        if C >= _CHANNELS_LAST_MIN_CHANNELS or _apple_mma_serves[input.dtype](
+            ctx, Int(filter.dim[2]()), Int(filter.dim[3]()), C, stride, dilation
+        ):
+            _conv_transposed_gpu_via_channels_last[output_type](
+                input,
+                filter,
+                output_shape,
+                stride,
+                dilation,
+                padding,
+                epilogue_fn,
+                ctx,
+            )
+            return
+
     if _conv_transposed_gpu_apple_mma[
         output_type,
         channels_first=channels_first,

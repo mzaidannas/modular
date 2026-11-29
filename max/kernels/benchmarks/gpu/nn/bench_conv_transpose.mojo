@@ -93,6 +93,11 @@ def bench_conv_transpose[
         and min_taps >= 2
         and min_taps * c >= 16
     )
+    # NCHW runs on channels-last copies from 32 input channels, or when the
+    # M5 path serves the shape; otherwise on the NCHW gather kernel.
+    var nchw_path = String("via_nhwc_", "m5_mma" if m5_mma else gpu_path) if (
+        c >= 32 or m5_mma
+    ) else gpu_path
     var shape_id = String(
         dtype,
         "/N=",
@@ -306,7 +311,9 @@ def bench_conv_transpose[
                     cpu_rel,
                 )
                 if max_rel > (2e-2 if dtype == .bfloat16 else 1e-3):
-                    raise Error("GPU result differs from reference: " + shape_id)
+                    raise Error(
+                        "GPU result differs from reference: " + shape_id
+                    )
 
         b.bench_function(
             gpu_bench,
@@ -315,7 +322,9 @@ def bench_conv_transpose[
                     "conv_transpose_gpu_",
                     "nchw_cfrs" if channels_first else "nhwc_rsfc",
                     "_",
-                    "m5_mma" if m5_mma and not channels_first else gpu_path,
+                    nchw_path if channels_first else (
+                        "m5_mma" if m5_mma else gpu_path
+                    ),
                 ),
                 input_id=shape_id,
             ),

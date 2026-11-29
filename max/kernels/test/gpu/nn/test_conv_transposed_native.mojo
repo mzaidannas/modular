@@ -175,17 +175,17 @@ def test_conv_transposed_native[
         for h in range(H):
             for w in range(W):
                 for c in range(in_channels):
-                    var coord = Coord(
-                        n, c, h, w
-                    ) if channels_first else Coord(n, h, w, c)
+                    var coord = Coord(n, c, h, w) if channels_first else Coord(
+                        n, h, w, c
+                    )
                     input_staging_tt.store(coord, input_host[n, h, w, c])
     for r in range(R):
         for s in range(S):
             for f in range(out_channels):
                 for c in range(in_channels):
-                    var coord = Coord(
-                        c, f, r, s
-                    ) if channels_first else Coord(r, s, f, c)
+                    var coord = Coord(c, f, r, s) if channels_first else Coord(
+                        r, s, f, c
+                    )
                     filter_staging_tt.store(coord, filter_host[r, s, f, c])
 
     var d_input = ctx.enqueue_create_buffer[dtype](input_size)
@@ -250,7 +250,9 @@ def test_conv_transposed_native[
     var output_ref = TileTensor(
         output_ref_ptr, row_major(Coord(IndexList[4](N, HO, WO, out_channels)))
     )
-    var output_got = TileTensor(output_dev_host_ptr, row_major(Coord(output_dims)))
+    var output_got = TileTensor(
+        output_dev_host_ptr, row_major(Coord(output_dims))
+    )
     for n in range(N):
         for ho in range(HO):
             for wo in range(WO):
@@ -283,8 +285,10 @@ def test_conv_transposed_bf16[
     stride_val: Int = 1,
     pad_val: Int = 0,
     fused: Bool = False,
+    channels_first: Bool = False,
 ](ctx: DeviceContext) raises:
-    """Compares a bf16 NHWC / RSFC transposed convolution through
+    """Compares a bf16 NHWC / RSFC (or NCHW / CFRS) transposed convolution
+    through
     `conv_transposed_gpu` against an fp32 reference on the same bf16 values.
 
     On Apple M5 the eligible shapes run as stride-phase forward convolutions
@@ -303,6 +307,8 @@ def test_conv_transposed_bf16[
         pad_val: Symmetric padding along both spatial axes.
         fused: Whether to go through the epilogue overload with an epilogue
             that doubles each value.
+        channels_first: Whether the device tensors are NCHW with a CFRS
+            filter, which run on channels-last copies.
 
     Args:
         ctx: Device context used to launch the kernels.
@@ -334,7 +340,18 @@ def test_conv_transposed_bf16[
         pad_val,
         " fused=",
         fused,
+        " nchw=",
+        channels_first,
     )
+    comptime input_dims = IndexList[4](
+        N, in_channels, H, W
+    ) if channels_first else IndexList[4](N, H, W, in_channels)
+    comptime filter_dims = IndexList[4](
+        in_channels, out_channels, R, S
+    ) if channels_first else IndexList[4](R, S, out_channels, in_channels)
+    comptime output_dims = IndexList[4](
+        N, out_channels, HO, WO
+    ) if channels_first else IndexList[4](N, HO, WO, out_channels)
 
     var input_f32 = ctx.enqueue_create_host_buffer[DType.float32](input_size)
     var filter_f32 = ctx.enqueue_create_host_buffer[DType.float32](filter_size)
@@ -348,12 +365,39 @@ def test_conv_transposed_bf16[
     random(TileTensor(input_f32, row_major(Coord(IndexList[1](input_size)))))
     random(TileTensor(filter_f32, row_major(Coord(IndexList[1](filter_size)))))
     # The reference sees the same bf16-rounded values the GPU does.
-    for i in range(input_size):
-        input_bf16[i] = input_f32[i].cast[DType.bfloat16]()
-        input_f32[i] = input_bf16[i].cast[DType.float32]()
-    for i in range(filter_size):
-        filter_bf16[i] = filter_f32[i].cast[DType.bfloat16]()
-        filter_f32[i] = filter_bf16[i].cast[DType.float32]()
+    var input_ref_tt = TileTensor(
+        input_f32, row_major(Coord(IndexList[4](N, H, W, in_channels)))
+    )
+    var filter_ref_tt = TileTensor(
+        filter_f32,
+        row_major(Coord(IndexList[4](R, S, out_channels, in_channels))),
+    )
+    var input_dev_tt = TileTensor(input_bf16, row_major(Coord(input_dims)))
+    var filter_dev_tt = TileTensor(filter_bf16, row_major(Coord(filter_dims)))
+    for n in range(N):
+        for h in range(H):
+            for w in range(W):
+                for c in range(in_channels):
+                    var v = input_ref_tt[n, h, w, c].cast[DType.bfloat16]()
+                    input_ref_tt.store(
+                        Coord(n, h, w, c), v.cast[DType.float32]()
+                    )
+                    var coord = Coord(n, c, h, w) if channels_first else Coord(
+                        n, h, w, c
+                    )
+                    input_dev_tt.store(coord, v)
+    for r in range(R):
+        for s in range(S):
+            for f in range(out_channels):
+                for c in range(in_channels):
+                    var v = filter_ref_tt[r, s, f, c].cast[DType.bfloat16]()
+                    filter_ref_tt.store(
+                        Coord(r, s, f, c), v.cast[DType.float32]()
+                    )
+                    var coord = Coord(c, f, r, s) if channels_first else Coord(
+                        r, s, f, c
+                    )
+                    filter_dev_tt.store(coord, v)
 
     conv_transpose_naive[DType.float32](
         TileTensor(
@@ -379,16 +423,9 @@ def test_conv_transposed_bf16[
     var d_output = ctx.enqueue_create_buffer[DType.bfloat16](output_size)
     ctx.enqueue_copy(d_input, input_bf16)
     ctx.enqueue_copy(d_filter, filter_bf16)
-    var input_dev = TileTensor(
-        d_input, row_major(Coord(IndexList[4](N, H, W, in_channels)))
-    )
-    var filter_dev = TileTensor(
-        d_filter,
-        row_major(Coord(IndexList[4](R, S, out_channels, in_channels))),
-    )
-    var output_dev = TileTensor(
-        d_output, row_major(Coord(IndexList[4](N, HO, WO, out_channels)))
-    )
+    var input_dev = TileTensor(d_input, row_major(Coord(input_dims)))
+    var filter_dev = TileTensor(d_filter, row_major(Coord(filter_dims)))
+    var output_dev = TileTensor(d_output, row_major(Coord(output_dims)))
 
     comptime if fused:
 
@@ -401,8 +438,14 @@ def test_conv_transposed_bf16[
                 val.cast[DType.bfloat16]() * Scalar[DType.bfloat16](scale),
             )
 
-        conv_transposed_gpu[DType.bfloat16, DType.bfloat16, DType.bfloat16](
-            row_major(Coord(IndexList[4](N, HO, WO, out_channels))),
+        conv_transposed_gpu[
+            DType.bfloat16,
+            DType.bfloat16,
+            DType.bfloat16,
+            channels_first=channels_first,
+            filter_is_cfrs=channels_first,
+        ](
+            row_major(Coord(output_dims)),
             input_dev.as_imm(),
             filter_dev.as_imm(),
             Coord(Index(stride_val, stride_val)),
@@ -412,7 +455,13 @@ def test_conv_transposed_bf16[
             ctx,
         )
     else:
-        conv_transposed_gpu[DType.bfloat16, DType.bfloat16, DType.bfloat16](
+        conv_transposed_gpu[
+            DType.bfloat16,
+            DType.bfloat16,
+            DType.bfloat16,
+            channels_first=channels_first,
+            filter_is_cfrs=channels_first,
+        ](
             output_dev,
             input_dev.as_imm(),
             filter_dev.as_imm(),
@@ -426,13 +475,25 @@ def test_conv_transposed_bf16[
     ctx.synchronize()
 
     # bf16 keeps 8 significant bits, so the output rounds by up to 2^-8.
-    for i in range(output_size):
-        assert_almost_equal(
-            output_ref[i] * Float32(scale),
-            output_got[i].cast[DType.float32](),
-            rtol=2e-2,
-            atol=5e-2,
-        )
+    var output_ref_tt = TileTensor(
+        output_ref, row_major(Coord(IndexList[4](N, HO, WO, out_channels)))
+    )
+    var output_got_tt = TileTensor(output_got, row_major(Coord(output_dims)))
+    for n in range(N):
+        for ho in range(HO):
+            for wo in range(WO):
+                for f in range(out_channels):
+                    var coord = Coord(
+                        n, f, ho, wo
+                    ) if channels_first else Coord(n, ho, wo, f)
+                    assert_almost_equal(
+                        output_ref_tt[n, ho, wo, f] * Float32(scale),
+                        output_got_tt.load[width=1](coord).cast[
+                            DType.float32
+                        ](),
+                        rtol=2e-2,
+                        atol=5e-2,
+                    )
     print("  Succeed")
 
     _ = input_f32^
@@ -556,6 +617,32 @@ def main() raises:
             stride_val=2,
             channels_first=True,
         ](ctx)
+        # NCHW with enough channels to run on channels-last copies.
+        test_conv_transposed_native[
+            H=6,
+            W=5,
+            R=4,
+            S=4,
+            in_channels=40,
+            out_channels=12,
+            N=2,
+            stride_val=2,
+            pad_val=1,
+            channels_first=True,
+        ](ctx)
+        test_conv_transposed_native[
+            H=6,
+            W=5,
+            R=3,
+            S=3,
+            in_channels=40,
+            out_channels=6,
+            stride_val=2,
+            dilation_val=2,
+            pad_val=1,
+            channels_first=True,
+            fused=True,
+        ](ctx)
 
         # bf16 NHWC through the dispatcher. On Apple M5 the first four run as
         # stride-phase forward convolutions on the Neural Accelerators; 3x3
@@ -610,5 +697,29 @@ def main() raises:
                 out_channels=8,
                 stride_val=2,
                 pad_val=1,
+            ](ctx)
+            # NCHW / CFRS bf16: on M5 the channels-last copies feed the
+            # Neural Accelerators, plain and fused.
+            test_conv_transposed_bf16[
+                H=8,
+                W=8,
+                R=4,
+                S=4,
+                in_channels=16,
+                out_channels=24,
+                N=2,
+                stride_val=2,
+                pad_val=1,
+                channels_first=True,
+            ](ctx)
+            test_conv_transposed_bf16[
+                H=1,
+                W=40,
+                R=1,
+                S=7,
+                in_channels=32,
+                out_channels=16,
+                channels_first=True,
+                fused=True,
             ](ctx)
         print("All native conv_transpose tests passed.")
