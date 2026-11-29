@@ -46,7 +46,7 @@ from max.algorithm import (
     elementwise,
     sync_parallelize,
 )
-from max.gpu import block_dim, block_idx, grid_dim, thread_idx
+from max.gpu import block_dim, block_idx, global_idx, grid_dim, thread_idx
 from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 from max.gpu.sync import barrier
 from layout import (
@@ -1783,7 +1783,7 @@ def conv_transposed_gpu[
                 coords, val.cast[output_type]()
             )
 
-        conv_transposed_gpu_gather[
+        _conv_transposed_gpu_portable[
             output_type,
             channels_first=channels_first,
             filter_is_cfrs=filter_is_cfrs,
@@ -1883,7 +1883,7 @@ def conv_transposed_gpu[
         comptime assert (
             OutputLayoutType.rank == 4
         ), "the native GPU conv_transpose supports rank-4 (2D) outputs only"
-        conv_transposed_gpu_gather[
+        _conv_transposed_gpu_portable[
             output_type,
             channels_first=channels_first,
             filter_is_cfrs=filter_is_cfrs,
@@ -2556,3 +2556,327 @@ def conv_transposed_gpu_gather[
             host_args=(epilogue_fn,),
         )
 
+
+# ===----------------------------------------------------------------------=== #
+# Apple M5: Polyphase Transposed Convolution on the Neural Accelerators        #
+# ===----------------------------------------------------------------------=== #
+#
+# A stride-`s` transposed convolution is `s_h * s_w` interleaved forward
+# convolutions. Output row `ho` takes filter rows `r` with
+# `r == (ho + pad_h) mod s_h` only. Writing `ho + pad_h = s_h * q + p`, those
+# rows are `r = p + s_h * t` for `t < T_h(p) = ceil((R - p) / s_h)`, and they
+# read input row `q - t`. Flipping `t` turns the sum into a stride-1 forward
+# correlation over `q` with the `T_h(p)`-row sub-filter
+# `W_p[k] = W[p + s_h * (T_h(p) - 1 - k)]` and padding `T_h(p) - 1`. The width
+# axis is the same.
+#
+# Each phase therefore runs on the M5 fused online-im2col conv
+# (`dispatch_fused_im2col_conv2d_apple`), whose 16x16x16 simdgroup MMA runs on
+# the GPU cores' Neural Accelerators that M1-M4 lack. Its epilogue scatters
+# sub-convolution output `(q_h, q_w)` to `(s_h * q_h + p_h - pad_h,
+# s_w * q_w + p_w - pad_w)` and drops the cropped border.
+
+
+@__name(t"conv_transpose_phase_filter_{filter_type}_cfrs_{filter_is_cfrs}")
+def _conv_transpose_phase_filter_kernel[
+    filter_type: DType,
+    filter_is_cfrs: Bool,
+    FilterLayoutType: TensorLayout,
+    filter_origin: ImmOrigin,
+    FilterEngine: TensorEngine,
+    PhaseLayoutType: TensorLayout,
+    phase_origin: MutOrigin,
+    PhaseEngine: TensorEngine,
+](
+    filter: TileTensor[
+        filter_type, FilterLayoutType, filter_origin, Engine=FilterEngine
+    ],
+    phase_filter: TileTensor[
+        filter_type, PhaseLayoutType, phase_origin, Engine=PhaseEngine
+    ],
+    phase: Coord[Int, Int],
+    stride: Coord[Int, Int],
+):
+    """Gathers one stride phase's filter taps, flipped, into the
+    `[T_h, T_w, C_in, C_out]` filter of the equivalent forward convolution.
+
+    Parameters:
+        filter_type: Element type of both filters.
+        filter_is_cfrs: Whether `filter` is CFRS, not RSFC.
+        FilterLayoutType: Memory layout of `filter`.
+        filter_origin: Origin of `filter`.
+        FilterEngine: Storage engine of `filter`.
+        PhaseLayoutType: Memory layout of `phase_filter`.
+        phase_origin: Origin of `phase_filter`.
+        PhaseEngine: Storage engine of `phase_filter`.
+
+    Args:
+        filter: Transposed-convolution filter in RSFC or CFRS layout.
+        phase_filter: Forward-convolution filter for the phase, RSCF.
+        phase: Output phase `(p_h, p_w)`.
+        stride: Stride along the height and width.
+    """
+    var t_h = Int(phase_filter.dim[0]())
+    var t_w = Int(phase_filter.dim[1]())
+    var C = Int(phase_filter.dim[2]())
+    var F = Int(phase_filter.dim[3]())
+    var i = Int(global_idx.x)
+    if i >= t_h * t_w * C * F:
+        return
+    var rest, f = divmod(i, F)
+    var tap, c = divmod(rest, C)
+    var k_h, k_w = divmod(tap, t_w)
+    var r = Int(phase[0]) + Int(stride[0]) * (t_h - 1 - k_h)
+    var s = Int(phase[1]) + Int(stride[1]) * (t_w - 1 - k_w)
+    phase_filter.store(
+        Coord(k_h, k_w, c, f),
+        filter.load[width=1](_filter_coord[filter_is_cfrs](r, s, f, c)),
+    )
+
+
+def _conv_transposed_gpu_apple_mma[
+    EpilogueFnType: ConvSimdEpilogueFn,
+    //,
+    output_type: DType,
+    channels_first: Bool,
+    filter_is_cfrs: Bool,
+](
+    input: TileTensor[mut=False, address_space=.GENERIC, ...],
+    filter: TileTensor[mut=False, address_space=.GENERIC, ...],
+    output_shape: Coord[Int, Int, Int, Int],
+    stride: Coord[Int, Int],
+    dilation: Coord[Int, Int],
+    padding: Coord[Int, Int],
+    epilogue_fn: EpilogueFnType,
+    ctx: DeviceContext,
+) raises -> Bool:
+    """Runs a 2D transposed convolution as stride-phase forward convolutions on
+    the Apple M5 Neural Accelerators.
+
+    Returns False, with nothing enqueued, unless every phase is one the M5
+    fused conv serves: bf16 NHWC input on an M5 or newer, dilation 1, and
+    every phase with more than one tap and at least 16 taps times input
+    channels. The shortest phase has `floor(R / s_h) x floor(S / s_w)` taps.
+
+    Parameters:
+        EpilogueFnType: Type of `epilogue_fn` (inferred).
+        output_type: Element type of the output values.
+        channels_first: Whether the input and output are NCHW.
+        filter_is_cfrs: Whether the filter is CFRS, not RSFC.
+
+    Args:
+        input: Input tensor in NHWC layout.
+        filter: Filter tensor in RSFC or CFRS layout.
+        output_shape: Output shape in the output's own layout.
+        stride: Stride along the height and width.
+        dilation: Dilation along the height and width.
+        padding: Lower padding along the height and width.
+        epilogue_fn: Stores each output value with its NHWC coordinate.
+        ctx: Device context used to launch the kernels.
+
+    Returns:
+        True if the kernels were enqueued.
+
+    Raises:
+        If a launch fails.
+    """
+    comptime if not (
+        ctx.target.is_apple_gpu()
+        and input.dtype == .bfloat16
+        and filter.dtype == .bfloat16
+        and not channels_first
+        and input.flat_rank == 4
+        and filter.flat_rank == 4
+    ):
+        return False
+    else:
+        from nn.conv.gpu.im2col_matmul_2d import (
+            dispatch_fused_im2col_conv2d_apple,
+        )
+
+        if Int(dilation[0]) != 1 or Int(dilation[1]) != 1:
+            return False
+        if ctx.compute_capability() < 5:
+            return False
+
+        var N = Int(input.dim[0]())
+        var H = Int(input.dim[1]())
+        var W = Int(input.dim[2]())
+        var C = Int(input.dim[3]())
+        var R = Int(filter.dim[2 if filter_is_cfrs else 0]())
+        var S = Int(filter.dim[3 if filter_is_cfrs else 1]())
+        var HO = Int(output_shape[1])
+        var WO = Int(output_shape[2])
+        var F = Int(output_shape[3])
+        var stride_h = Int(stride[0])
+        var stride_w = Int(stride[1])
+        var pad_h = Int(padding[0])
+        var pad_w = Int(padding[1])
+
+        var min_taps = (R // stride_h) * (S // stride_w)
+        if (
+            R < stride_h
+            or S < stride_w
+            or min_taps < 2
+            or min_taps * C < 16
+            or N * HO * WO * F == 0
+        ):
+            return False
+
+        var max_t_h = ceildiv(R, stride_h)
+        var max_t_w = ceildiv(S, stride_w)
+        var phase_filter_buf = ctx.enqueue_create_buffer[filter.dtype](
+            max_t_h * max_t_w * C * F
+        )
+        # The fused conv reads its output's shape; the epilogue does every
+        # store, so this scratch is never written.
+        var scratch_buf = ctx.enqueue_create_buffer[output_type](
+            N * (H + max_t_h - 1) * (W + max_t_w - 1) * F
+        )
+        var unit = 1
+        var unit_stride = Coord(unit, unit)
+
+        for p_h in range(stride_h):
+            for p_w in range(stride_w):
+                var t_h = ceildiv(R - p_h, stride_h)
+                var t_w = ceildiv(S - p_w, stride_w)
+                var phase_filter = TileTensor(
+                    phase_filter_buf.unsafe_ptr(),
+                    row_major(t_h, t_w, C, F),
+                )
+                comptime repack = _conv_transpose_phase_filter_kernel[
+                    filter.dtype,
+                    filter_is_cfrs,
+                    filter.LayoutType,
+                    ImmOrigin(filter.origin),
+                    filter.Engine,
+                    phase_filter.LayoutType,
+                    phase_filter.origin,
+                    phase_filter.Engine,
+                ]
+                ctx.enqueue_function[repack](
+                    filter.as_imm(),
+                    phase_filter,
+                    Coord(p_h, p_w),
+                    Coord(stride_h, stride_w),
+                    execution_config=GridBlockLaunchConfig(
+                        grid_dim=ceildiv(t_h * t_w * C * F, 256),
+                        block_dim=256,
+                    ),
+                )
+
+                var sub_output = TileTensor(
+                    scratch_buf.unsafe_ptr(),
+                    row_major(N, H + t_h - 1, W + t_w - 1, F),
+                )
+
+                @inline(.always)
+                def phase_store[
+                    _dtype: DType, _width: SIMDLength, alignment: Int = 1
+                ](coords: Coord, val: SIMD[_dtype, _width]) {
+                    var epilogue_fn,
+                    var p_h,
+                    var p_w,
+                    var stride_h,
+                    var stride_w,
+                    var pad_h,
+                    var pad_w,
+                    var HO,
+                    var WO,
+                }:
+                    var ho = stride_h * Int(coords[1]) + p_h - pad_h
+                    var wo = stride_w * Int(coords[2]) + p_w - pad_w
+                    if 0 <= ho < HO and 0 <= wo < WO:
+                        epilogue_fn[alignment=alignment](
+                            (Int(coords[0]), ho, wo, Int(coords[3])), val
+                        )
+
+                if not dispatch_fused_im2col_conv2d_apple[has_epilogue_fn=True](
+                    input,
+                    phase_filter.as_imm(),
+                    sub_output,
+                    unit_stride,
+                    unit_stride,
+                    Coord(t_h - 1, t_w - 1),
+                    1,
+                    ctx,
+                    phase_store,
+                ):
+                    # Unreachable under the gates above; the caller's gather
+                    # kernel rewrites every output if it ever happens.
+                    return False
+
+        _ = phase_filter_buf^
+        _ = scratch_buf^
+        return True
+
+
+def _conv_transposed_gpu_portable[
+    EpilogueFnType: ConvSimdEpilogueFn,
+    //,
+    output_type: DType,
+    channels_first: Bool = False,
+    filter_is_cfrs: Bool = False,
+](
+    input: TileTensor[mut=False, address_space=.GENERIC, ...],
+    filter: TileTensor[mut=False, address_space=.GENERIC, ...],
+    output_shape: Coord[Int, Int, Int, Int],
+    stride: Coord[Int, Int],
+    dilation: Coord[Int, Int],
+    padding: Coord[Int, Int],
+    epilogue_fn: EpilogueFnType,
+    ctx: DeviceContext,
+) raises:
+    """Runs a 2D transposed convolution off NVIDIA: on the M5 Neural
+    Accelerators where `_conv_transposed_gpu_apple_mma` serves the shape, and
+    on the native gather kernel otherwise.
+
+    Parameters:
+        EpilogueFnType: Type of `epilogue_fn` (inferred).
+        output_type: Element type of the output values.
+        channels_first: Whether the input and output are NCHW, not NHWC.
+        filter_is_cfrs: Whether the filter is CFRS, not RSFC.
+
+    Args:
+        input: Input tensor in NHWC or NCHW layout.
+        filter: Filter tensor in RSFC or CFRS layout.
+        output_shape: Output shape in the output's own layout.
+        stride: Stride along the height and width.
+        dilation: Dilation along the height and width.
+        padding: Lower padding along the height and width.
+        epilogue_fn: Stores each output value with its coordinate in the
+            output's layout.
+        ctx: Device context used to launch the kernels.
+
+    Raises:
+        If a launch fails.
+    """
+    if _conv_transposed_gpu_apple_mma[
+        output_type,
+        channels_first=channels_first,
+        filter_is_cfrs=filter_is_cfrs,
+    ](
+        input,
+        filter,
+        output_shape,
+        stride,
+        dilation,
+        padding,
+        epilogue_fn,
+        ctx,
+    ):
+        return
+    conv_transposed_gpu_gather[
+        output_type,
+        channels_first=channels_first,
+        filter_is_cfrs=filter_is_cfrs,
+    ](
+        input,
+        filter,
+        output_shape,
+        stride,
+        dilation,
+        padding,
+        epilogue_fn,
+        ctx,
+    )

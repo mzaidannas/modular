@@ -272,6 +272,180 @@ def test_conv_transposed_native[
     _ = d_output^
 
 
+def test_conv_transposed_bf16[
+    H: Int,
+    W: Int,
+    R: Int,
+    S: Int,
+    in_channels: Int,
+    out_channels: Int,
+    N: Int = 1,
+    stride_val: Int = 1,
+    pad_val: Int = 0,
+    fused: Bool = False,
+](ctx: DeviceContext) raises:
+    """Compares a bf16 NHWC / RSFC transposed convolution through
+    `conv_transposed_gpu` against an fp32 reference on the same bf16 values.
+
+    On Apple M5 the eligible shapes run as stride-phase forward convolutions
+    on the Neural Accelerators; the rest, and older GPUs, use the gather
+    kernel.
+
+    Parameters:
+        H: Input height.
+        W: Input width.
+        R: Filter height.
+        S: Filter width.
+        in_channels: Number of input channels.
+        out_channels: Number of output channels.
+        N: Batch size.
+        stride_val: Stride along both spatial axes.
+        pad_val: Symmetric padding along both spatial axes.
+        fused: Whether to go through the epilogue overload with an epilogue
+            that doubles each value.
+
+    Args:
+        ctx: Device context used to launch the kernels.
+    """
+    comptime HO = stride_val * (H - 1) + R - 2 * pad_val
+    comptime WO = stride_val * (W - 1) + S - 2 * pad_val
+    comptime input_size = N * H * W * in_channels
+    comptime filter_size = R * S * out_channels * in_channels
+    comptime output_size = N * HO * WO * out_channels
+    comptime scale = 2 if fused else 1
+    print(
+        "bf16 N=",
+        N,
+        " H=",
+        H,
+        " W=",
+        W,
+        " R=",
+        R,
+        " S=",
+        S,
+        " Cin=",
+        in_channels,
+        " Cout=",
+        out_channels,
+        " stride=",
+        stride_val,
+        " pad=",
+        pad_val,
+        " fused=",
+        fused,
+    )
+
+    var input_f32 = ctx.enqueue_create_host_buffer[DType.float32](input_size)
+    var filter_f32 = ctx.enqueue_create_host_buffer[DType.float32](filter_size)
+    var output_ref = ctx.enqueue_create_host_buffer[DType.float32](output_size)
+    var input_bf16 = ctx.enqueue_create_host_buffer[DType.bfloat16](input_size)
+    var filter_bf16 = ctx.enqueue_create_host_buffer[DType.bfloat16](
+        filter_size
+    )
+    var output_got = ctx.enqueue_create_host_buffer[DType.bfloat16](output_size)
+    ctx.synchronize()
+    random(TileTensor(input_f32, row_major(Coord(IndexList[1](input_size)))))
+    random(TileTensor(filter_f32, row_major(Coord(IndexList[1](filter_size)))))
+    # The reference sees the same bf16-rounded values the GPU does.
+    for i in range(input_size):
+        input_bf16[i] = input_f32[i].cast[DType.bfloat16]()
+        input_f32[i] = input_bf16[i].cast[DType.float32]()
+    for i in range(filter_size):
+        filter_bf16[i] = filter_f32[i].cast[DType.bfloat16]()
+        filter_f32[i] = filter_bf16[i].cast[DType.float32]()
+
+    conv_transpose_naive[DType.float32](
+        TileTensor(
+            output_ref,
+            row_major(Coord(IndexList[5](N, 1, HO, WO, out_channels))),
+        ),
+        TileTensor(
+            input_f32, row_major(Coord(IndexList[5](N, 1, H, W, in_channels)))
+        ),
+        TileTensor(
+            filter_f32,
+            row_major(Coord(IndexList[5](1, R, S, out_channels, in_channels))),
+        ),
+        Coord(Index(1, stride_val, stride_val)),
+        Coord(Index(1, 1, 1)),
+        Coord(Index(0, 0)),
+        Coord(Index(pad_val, pad_val)),
+        Coord(Index(pad_val, pad_val)),
+    )
+
+    var d_input = ctx.enqueue_create_buffer[DType.bfloat16](input_size)
+    var d_filter = ctx.enqueue_create_buffer[DType.bfloat16](filter_size)
+    var d_output = ctx.enqueue_create_buffer[DType.bfloat16](output_size)
+    ctx.enqueue_copy(d_input, input_bf16)
+    ctx.enqueue_copy(d_filter, filter_bf16)
+    var input_dev = TileTensor(
+        d_input, row_major(Coord(IndexList[4](N, H, W, in_channels)))
+    )
+    var filter_dev = TileTensor(
+        d_filter,
+        row_major(Coord(IndexList[4](R, S, out_channels, in_channels))),
+    )
+    var output_dev = TileTensor(
+        d_output, row_major(Coord(IndexList[4](N, HO, WO, out_channels)))
+    )
+
+    comptime if fused:
+
+        @inline(.always)
+        def scaled_store[
+            _dtype: DType, width: SIMDLength, alignment: Int = 1
+        ](coords: Coord, val: SIMD[_dtype, width]) {var output_dev}:
+            output_dev.store[width=Int(width), alignment=alignment](
+                coords,
+                val.cast[DType.bfloat16]() * Scalar[DType.bfloat16](scale),
+            )
+
+        conv_transposed_gpu[DType.bfloat16, DType.bfloat16, DType.bfloat16](
+            row_major(Coord(IndexList[4](N, HO, WO, out_channels))),
+            input_dev.as_imm(),
+            filter_dev.as_imm(),
+            Coord(Index(stride_val, stride_val)),
+            Coord(Index(1, 1)),
+            Coord(Index(pad_val, pad_val)),
+            scaled_store,
+            ctx,
+        )
+    else:
+        conv_transposed_gpu[DType.bfloat16, DType.bfloat16, DType.bfloat16](
+            output_dev,
+            input_dev.as_imm(),
+            filter_dev.as_imm(),
+            Coord(Index(stride_val, stride_val)),
+            Coord(Index(1, 1)),
+            Coord(Index(pad_val, pad_val)),
+            ctx,
+        )
+
+    ctx.enqueue_copy(output_got, d_output)
+    ctx.synchronize()
+
+    # bf16 keeps 8 significant bits, so the output rounds by up to 2^-8.
+    for i in range(output_size):
+        assert_almost_equal(
+            output_ref[i] * Float32(scale),
+            output_got[i].cast[DType.float32](),
+            rtol=2e-2,
+            atol=5e-2,
+        )
+    print("  Succeed")
+
+    _ = input_f32^
+    _ = filter_f32^
+    _ = output_ref^
+    _ = input_bf16^
+    _ = filter_bf16^
+    _ = output_got^
+    _ = d_input^
+    _ = d_filter^
+    _ = d_output^
+
+
 def main() raises:
     with DeviceContext() as ctx:
         # Basic 1x1 in/out channel sweeps over stride / dilation / padding.
@@ -383,4 +557,58 @@ def main() raises:
             channels_first=True,
         ](ctx)
 
+        # bf16 NHWC through the dispatcher. On Apple M5 the first four run as
+        # stride-phase forward convolutions on the Neural Accelerators; 3x3
+        # stride 2 has a one-tap phase, so it takes the gather kernel.
+        comptime if not ctx.target.is_nvidia_gpu():
+            test_conv_transposed_bf16[
+                H=8,
+                W=8,
+                R=4,
+                S=4,
+                in_channels=16,
+                out_channels=24,
+                N=2,
+                stride_val=2,
+                pad_val=1,
+            ](ctx)
+            test_conv_transposed_bf16[
+                H=9,
+                W=7,
+                R=3,
+                S=3,
+                in_channels=8,
+                out_channels=5,
+                pad_val=1,
+            ](ctx)
+            test_conv_transposed_bf16[
+                H=1,
+                W=40,
+                R=1,
+                S=7,
+                in_channels=32,
+                out_channels=16,
+                pad_val=0,
+            ](ctx)
+            test_conv_transposed_bf16[
+                H=8,
+                W=8,
+                R=4,
+                S=4,
+                in_channels=16,
+                out_channels=24,
+                stride_val=2,
+                pad_val=1,
+                fused=True,
+            ](ctx)
+            test_conv_transposed_bf16[
+                H=8,
+                W=8,
+                R=3,
+                S=3,
+                in_channels=16,
+                out_channels=8,
+                stride_val=2,
+                pad_val=1,
+            ](ctx)
         print("All native conv_transpose tests passed.")
