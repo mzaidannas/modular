@@ -16,7 +16,8 @@ For each shape and dtype (fp32, then bf16), times the register-tiled CPU
 kernel (`conv_transposed_cpu`) and the GPU dispatcher (`conv_transposed_gpu`)
 in NHWC / RSFC, and the GPU again in NCHW / CFRS. Off NVIDIA the dispatcher
 runs bf16 NHWC shapes it can serve as stride-phase forward convolutions on
-the Apple M5 Neural Accelerators (`m5_mma` rows) and everything else on the
+the Apple M5 Neural Accelerators (`m5_mma` rows), filters equal to their
+stride as one GEMM on them (`m5_gemm` rows), and everything else on the
 native gather kernel; for bf16 the gather kernel is also timed on its own as
 the baseline. The GPU NHWC result is checked against the CPU result before
 its time is reported.
@@ -93,9 +94,23 @@ def bench_conv_transpose[
         and min_taps >= 2
         and min_taps * c >= 16
     )
+    # Mirrors the gates of the M5 GEMM path (filter equal to stride).
+    var m5_gemm = (
+        dtype == .bfloat16
+        and ctx.target.is_apple_gpu()
+        and ctx.compute_capability() >= 5
+        and r == stride
+        and s == stride
+        and n * h * w > 1
+        and r * s * f >= 64
+        and c >= 16
+    )
+    var m5_path = String(
+        "m5_gemm" if m5_gemm else ("m5_mma" if m5_mma else gpu_path)
+    )
     # NCHW runs on channels-last copies from 32 input channels, or when the
-    # M5 path serves the shape; otherwise on the NCHW gather kernel.
-    var nchw_path = String("via_nhwc_", "m5_mma" if m5_mma else gpu_path) if (
+    # M5 polyphase path serves the shape; otherwise on the NCHW gather kernel.
+    var nchw_path = String("via_nhwc_", m5_path) if (
         c >= 32 or m5_mma
     ) else gpu_path
     var shape_id = String(
@@ -322,9 +337,7 @@ def bench_conv_transpose[
                     "conv_transpose_gpu_",
                     "nchw_cfrs" if channels_first else "nhwc_rsfc",
                     "_",
-                    nchw_path if channels_first else (
-                        "m5_mma" if m5_mma else gpu_path
-                    ),
+                    nchw_path if channels_first else m5_path,
                 ),
                 input_id=shape_id,
             ),

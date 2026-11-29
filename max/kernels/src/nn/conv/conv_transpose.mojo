@@ -2834,6 +2834,166 @@ def _conv_transposed_gpu_apple_mma[
         return True
 
 
+def _conv_transposed_gpu_apple_gemm[
+    EpilogueFnType: ConvSimdEpilogueFn,
+    //,
+    output_type: DType,
+    channels_first: Bool,
+    filter_is_cfrs: Bool,
+](
+    input: TileTensor[mut=False, address_space=.GENERIC, ...],
+    filter: TileTensor[mut=False, address_space=.GENERIC, ...],
+    output_shape: Coord[Int, Int, Int, Int],
+    stride: Coord[Int, Int],
+    dilation: Coord[Int, Int],
+    padding: Coord[Int, Int],
+    epilogue_fn: EpilogueFnType,
+    ctx: DeviceContext,
+) raises -> Bool:
+    """Runs a transposed convolution whose filter equals its stride as one
+    GEMM on the Apple M5 Neural Accelerators.
+
+    With `R == s_h` and `S == s_w` (a U-Net 2x2 stride-2 upsample, say), each
+    input pixel `(n, h, w)` writes its own `R x S` output block:
+    `out[n, s_h * h + i - pad_h, s_w * w + j - pad_w, f] =
+    sum_c in[n, h, w, c] * W[i, j, f, c]`. That is the GEMM
+    `[N * H * W, C_in] x [C_in, R * S * C_out]`, and an RSFC filter is
+    already its `[R * S * C_out, C_in]` transposed B operand. The epilogue
+    scatters each GEMM column to its output pixel and drops the cropped
+    border. Each stride phase would be a 1x1 convolution, which the
+    polyphase path does not serve.
+
+    Returns False, with nothing enqueued, unless the input is bf16 NHWC with
+    an RSFC filter on an M5 or newer, dilation is 1, and the GEMM is one the
+    M5 matmul takes (`N * H * W > 1`, `R * S * C_out >= 64`, `C_in >= 16`).
+
+    Parameters:
+        EpilogueFnType: Type of `epilogue_fn` (inferred).
+        output_type: Element type of the output values.
+        channels_first: Whether the input and output are NCHW.
+        filter_is_cfrs: Whether the filter is CFRS, not RSFC.
+
+    Args:
+        input: Input tensor in NHWC layout.
+        filter: Filter tensor in RSFC layout.
+        output_shape: Output shape `(N, HO, WO, C_out)`.
+        stride: Stride along the height and width.
+        dilation: Dilation along the height and width.
+        padding: Lower padding along the height and width.
+        epilogue_fn: Stores each output value with its NHWC coordinate.
+        ctx: Device context used to launch the kernels.
+
+    Returns:
+        True if the GEMM was enqueued.
+
+    Raises:
+        If the launch fails.
+    """
+    comptime if not (
+        ctx.target.is_apple_gpu()
+        and input.dtype == .bfloat16
+        and filter.dtype == .bfloat16
+        and not channels_first
+        and not filter_is_cfrs
+        and input.flat_rank == 4
+        and filter.flat_rank == 4
+    ):
+        return False
+    else:
+        from linalg.matmul.gpu import _matmul_gpu
+
+        var N = Int(input.dim[0]())
+        var H = Int(input.dim[1]())
+        var W = Int(input.dim[2]())
+        var C = Int(input.dim[3]())
+        var R = Int(filter.dim[0]())
+        var S = Int(filter.dim[1]())
+        var F = Int(filter.dim[2]())
+        var HO = Int(output_shape[1])
+        var WO = Int(output_shape[2])
+        var stride_h = Int(stride[0])
+        var stride_w = Int(stride[1])
+        var pad_h = Int(padding[0])
+        var pad_w = Int(padding[1])
+
+        var M = N * H * W
+        var cols = R * S * F
+        if (
+            R != stride_h
+            or S != stride_w
+            or Int(dilation[0]) != 1
+            or Int(dilation[1]) != 1
+            or M <= 1
+            or cols < 64
+            or C < 16
+            or HO * WO == 0
+            or ctx.compute_capability() < 5
+        ):
+            return False
+
+        var a = TileTensor(input.unsafe_ptr(), row_major(M, C))
+        var b = TileTensor(filter.unsafe_ptr(), row_major(cols, C))
+        # The epilogue does every store, so this scratch is never written.
+        var c_buf = ctx.enqueue_create_buffer[output_type](M * cols)
+        var c = TileTensor(c_buf.unsafe_ptr(), row_major(M, cols))
+        var HW = H * W
+        var SF = S * F
+
+        @inline(.always)
+        def scatter[
+            _dtype: DType,
+            _width: SIMDLength,
+            *,
+            alignment: Int,
+        ](coords_2d: Coord, val: SIMD[_dtype, _width]) {
+            var epilogue_fn,
+            var HW,
+            var W,
+            var SF,
+            var F,
+            var stride_h,
+            var stride_w,
+            var pad_h,
+            var pad_w,
+            var HO,
+            var WO,
+        }:
+            comptime assert (
+                coords_2d.rank == 2
+            ), "the matmul epilogue contract is rank 2"
+            var n, hw = divmod(Int(coords_2d[0]), HW)
+            var h, w = divmod(hw, W)
+            var col = Int(coords_2d[1])
+            var i, rest = divmod(col, SF)
+            var j, f = divmod(rest, F)
+            if f + Int(_width) <= F:
+                var ho = stride_h * h + i - pad_h
+                var wo = stride_w * w + j - pad_w
+                if 0 <= ho < HO and 0 <= wo < WO:
+                    epilogue_fn[alignment=alignment](
+                        (n, ho, wo, f), rebind[SIMD[output_type, _width]](val)
+                    )
+            else:
+                # The run crosses into the next filter tap's block, which can
+                # be on the next filter row, so each lane maps on its own.
+                comptime for lane in range(Int(_width)):
+                    var i_l, rest_l = divmod(col + lane, SF)
+                    var j_l, f_l = divmod(rest_l, F)
+                    var ho_l = stride_h * h + i_l - pad_h
+                    var wo_l = stride_w * w + j_l - pad_w
+                    if 0 <= ho_l < HO and 0 <= wo_l < WO:
+                        epilogue_fn(
+                            (n, ho_l, wo_l, f_l),
+                            rebind[Scalar[output_type]](val[lane]),
+                        )
+
+        _matmul_gpu[use_tensor_core=True, transpose_b=True](
+            c, a.as_imm(), b.as_imm(), scatter, ctx
+        )
+        _ = c_buf^
+        return True
+
+
 @__name(t"conv_transpose_to_channels_last_{dtype}_filter_{is_filter}")
 def _conv_transpose_to_channels_last_kernel[
     dtype: DType,
@@ -3035,8 +3195,9 @@ def _conv_transposed_gpu_portable[
     ctx: DeviceContext,
 ) raises:
     """Runs a 2D transposed convolution off NVIDIA: on the M5 Neural
-    Accelerators where `_conv_transposed_gpu_apple_mma` serves the shape, and
-    on the native gather kernel otherwise. NCHW inputs with enough channels,
+    Accelerators where `_conv_transposed_gpu_apple_gemm` (filter equal to
+    stride) or `_conv_transposed_gpu_apple_mma` (stride phases) serves the
+    shape, and on the native gather kernel otherwise. NCHW inputs with enough channels,
     or that the M5 path serves, run on channels-last copies.
 
     Parameters:
@@ -3076,6 +3237,21 @@ def _conv_transposed_gpu_portable[
             )
             return
 
+    if _conv_transposed_gpu_apple_gemm[
+        output_type,
+        channels_first=channels_first,
+        filter_is_cfrs=filter_is_cfrs,
+    ](
+        input,
+        filter,
+        output_shape,
+        stride,
+        dilation,
+        padding,
+        epilogue_fn,
+        ctx,
+    ):
+        return
     if _conv_transposed_gpu_apple_mma[
         output_type,
         channels_first=channels_first,

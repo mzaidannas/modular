@@ -698,6 +698,50 @@ def main() raises:
                 stride_val=2,
                 pad_val=1,
             ](ctx)
+            # Filter equal to stride: one GEMM on M5. 2x2 stride 2 (U-Net),
+            # padded and fused, a C_out whose GEMM runs cross filter columns,
+            # 3x3 stride 3, and NCHW.
+            test_conv_transposed_bf16[
+                H=6,
+                W=7,
+                R=2,
+                S=2,
+                in_channels=32,
+                out_channels=48,
+                N=2,
+                stride_val=2,
+            ](ctx)
+            test_conv_transposed_bf16[
+                H=6,
+                W=7,
+                R=2,
+                S=2,
+                in_channels=16,
+                out_channels=20,
+                stride_val=2,
+                pad_val=1,
+                fused=True,
+            ](ctx)
+            test_conv_transposed_bf16[
+                H=5,
+                W=4,
+                R=3,
+                S=3,
+                in_channels=24,
+                out_channels=10,
+                stride_val=3,
+                pad_val=1,
+            ](ctx)
+            test_conv_transposed_bf16[
+                H=6,
+                W=7,
+                R=2,
+                S=2,
+                in_channels=32,
+                out_channels=48,
+                stride_val=2,
+                channels_first=True,
+            ](ctx)
             # NCHW / CFRS bf16: on M5 the channels-last copies feed the
             # Neural Accelerators, plain and fused.
             test_conv_transposed_bf16[
